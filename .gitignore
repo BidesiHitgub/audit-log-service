@@ -1,0 +1,4 @@
+*.pdf
+.vs/
+bin/
+obj/
