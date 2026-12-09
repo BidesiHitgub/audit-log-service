@@ -8,3 +8,4 @@
 | 2026-12-09 | Review my Payload entry | Found a contradiction (specific shape vs no validation) and a vague size | Modified | Fixed the contradiction and set a 64 KB limit |
 | 2026-12-09 | Review my REQUIREMENTS.md | Fix heading spacing, add non-object payload check, add actorId limitation | Modified | Applied the fixes and kept the wording in my own style |
 | 2026-12-09 | How should the sequence number be assigned? | First said database auto-number, then corrected: auto-number can skip values after a failed insert | Modified | Assign sequence in a locked transaction as last + 1, so skipped numbers do not look like tampering |
+| 2026-12-09 | Draft the rest of the architecture doc | Sections on hash chain, canonical JSON, concurrency, redaction, API, verify | Modified | AI added extra items (hashVersion, duplicate-key rule, long redaction section). I removed them and kept only Scenario A items, to be added when needed |
