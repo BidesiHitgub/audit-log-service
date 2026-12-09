@@ -1,0 +1,9 @@
+# AI Usage Log
+
+| Date | Prompt | AI output | Decision | Why |
+|---|---|---|---|---|
+| 2026-12-09 | Briefly explain the Scenario A requirement from the document | Short summary of Scenario A: write API, query API, hash chain and verify endpoint | Accepted | Needed to understand the core requirement before writing requirements |
+| 2026-12-09 | How should authentication work? | Two API keys (writer, reader) in X-Api-Key header | Accepted | Simple, enough for a prototype, reusable for the regulator role in Scenario C |
+| 2026-12-09 | How to handle duplicate writes? | Idempotency-Key header with expiry | Modified | Rejected expiry because it needs a cache and allows duplicates after expiry; key is stored permanently with the record as the event identifier |
+| 2026-12-09 | Review my Payload entry | Found a contradiction (specific shape vs no validation) and a vague size | Modified | Fixed the contradiction and set a 64 KB limit |
+| 2026-12-09 | Review my REQUIREMENTS.md | Fix heading spacing, add non-object payload check, add actorId limitation | Modified | Applied the fixes and kept the wording in my own style |
