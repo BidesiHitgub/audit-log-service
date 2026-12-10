@@ -1,5 +1,6 @@
 ﻿namespace AuditLog.Api.Helper;
 
+public enum ApiRole { Reader, Writer }
 public class CommonConstants
 {
 
@@ -11,4 +12,6 @@ public class CommonConstants
     // previousHash of the first record: 64 zeros, same length as a SHA-256 hex hash.
     public const string Genesis = "0000000000000000000000000000000000000000000000000000000000000000";
     #endregion
+
+    public const string ApiKeyHeader = "X-Api-Key";
 }
