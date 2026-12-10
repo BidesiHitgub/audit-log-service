@@ -14,4 +14,8 @@ public class CommonConstants
     #endregion
 
     public const string ApiKeyHeader = "X-Api-Key";
+    // Not part of the hash, safe to change.
+    public const string IdempotencyKeyHeader = "Idempotency-Key";
+
+    public const string ItemKey = "IdempotencyKey";
 }
