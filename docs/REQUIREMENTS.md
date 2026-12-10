@@ -66,3 +66,74 @@
 - Mitigation: A unique constraint on the key in the database lets only
   one insert succeed, and the other request returns the existing record.
   Clients are expected to use a GUID for each new event.
+
+  ### 4. Query pagination and page size
+- Ambiguity: The spec asks for pagination on large result sets, but does not say
+  which kind of pagination, how many records a page holds, or how many a client
+  may ask for at most.
+
+- Assumption: Pagination uses `page` (starting at 1) and `pageSize`. The default
+  page size is 50 and the maximum is 100, both read from configuration. A larger
+  request is capped at the maximum. Records are returned in ascending order of
+  `sequence`, with an optional `order=desc`. The response contains `items`,
+  `page` and `pageSize`, and has no total count. A `page` or `pageSize` below 1
+  returns 400.
+
+- Reason: Page numbers are simple to use and simple to explain. A maximum page
+  size stops one request from reading too much from the database. Ascending
+  order matches the order in which the records were written.
+
+- Risk: On a very large table a high page number is slow, because the database
+  reads the earlier rows and skips them. Without a total count, a client cannot
+  know in advance how many pages exist.
+
+- Mitigation: The maximum page size and the filters keep each request small.
+  A client keeps asking for pages until the list is empty or shorter than
+  `pageSize`. A cursor based on `sequence` would be faster and is a future
+  improvement.
+
+  ### 5. Event time and the time range filter
+- Ambiguity: The spec has one `timestamp` and says it can be supplied by the
+  caller or assigned by the server. It also does not say which time the `from`
+  and `to` filters use, whether the ends are included, or how long a range may be.
+
+- Assumption: The server assigns one timestamp (`createdAt`) when it saves the
+  record, and a time sent by the caller is not accepted. `from` and `to` filter
+  on `createdAt`. `from` is included and `to` is not. If both are sent, `from`
+  must not be after `to` and the range must not be longer than 90 days
+  (configurable), otherwise the request returns 400. With only one of them, or
+  none, the range is open.
+
+- Reason: The clock of a caller can be wrong or changed on purpose, and an audit
+  trail needs a time it can trust. One timestamp is also simple. Including `from`
+  and excluding `to` means two ranges that follow each other never count the same
+  record twice and never miss one. The 90 day limit keeps one request small.
+
+- Risk: An event that happened earlier and was sent late shows the time it was
+  received, so the log cannot be searched by the time the event really happened.
+  A search over a longer period needs several requests.
+
+- Mitigation: A caller who needs the time of the event can put it in the
+  payload, but the server does not check it and the filters do not use it. The
+  limit is a configuration value, so it can be raised if needed.
+
+  ### 6. Time zone of the time filters
+- Ambiguity: The spec does not say in which time zone the times are stored or
+  sent. A client can send `from` and `to` with a `Z`, with an offset, or with no
+  zone at all.
+
+- Assumption: All times are stored and compared in UTC. A time with `Z` is used
+  as it is, and a time with an offset is converted to UTC. A time with no zone is
+  taken as UTC. Clients are asked to send times with a `Z`.
+
+- Reason: The audit log stores UTC, so one rule gives the same result for every
+  client. For a time with no zone, the only other choice is the time zone of the
+  server, which differs from machine to machine. The same request would then
+  return different records on different machines.
+
+- Risk: A client that sends a local time with no zone (for example Indian time)
+  gets results shifted by the difference to UTC, and nothing tells it so.
+
+- Mitigation: The README tells clients to send a `Z`. Unit tests cover the three
+  cases (UTC, offset, no zone). Rejecting a time with no zone would be stricter
+  and is a possible change.

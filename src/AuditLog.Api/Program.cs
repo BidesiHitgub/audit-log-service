@@ -1,5 +1,6 @@
 using AuditLog.Api.Data;
 using AuditLog.Api.Interface;
+using AuditLog.Api.Interfaces;
 using AuditLog.Api.Repositories;
 using AuditLog.Api.Service;
 using Microsoft.EntityFrameworkCore;
@@ -16,6 +17,8 @@ builder.Services.AddDbContext<AuditDbContext>(options =>
 
 builder.Services.AddScoped<IAuditRepository, AuditRepository>();
 builder.Services.AddScoped<IAuditWriteService, AuditWriteService>();
+builder.Services.AddScoped<IAuditReadRepository, AuditReadRepository>();
+builder.Services.AddScoped<IAuditReadService, AuditReadService>();
 
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())

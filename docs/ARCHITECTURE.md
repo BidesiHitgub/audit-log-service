@@ -122,11 +122,16 @@ There is no update or delete endpoint.
 
 ### Query
 
+`GET /audit/events` can be called with a reader key or a writer key. All parameters are optional.
+
 - Filters, any combination: `actorId`, `resourceType`, `resourceId`, `eventType`, `from`, `to`.
-- `from` and `to` apply to `createdAt`.
-- Order is ascending by `sequence` by default, with an optional `order` parameter.
-- Pagination uses `pageSize` and a `cursor` (the last `sequence` seen).
-- Default and maximum page size come from configuration. A larger request is capped at the maximum.
+- `from` and `to` apply to `createdAt`. `from` is inclusive and `to` is exclusive.
+- Times are UTC. A time without a zone is taken as UTC, because the server's own time zone would give different results on different machines. A time with an offset is converted to UTC.
+- If both `from` and `to` are sent, `from` must not be after `to` and the range must not be longer than 90 days (configurable). With only one of them, or none, the range is open.
+- Order is ascending by `sequence` by default, with an optional `order=desc`.
+- Pagination uses `page` (starting at 1) and `pageSize`. The default page size is 50 and the maximum is 100, both from configuration. A larger request is capped at the maximum.
+- The response has `items`, `page` and `pageSize`. There is no total count, so a client asks for the next page until the list is empty or shorter than `pageSize`.
+- An invalid parameter (`page` or `pageSize` below 1, an unknown `order`, a bad range) returns 400 with the problems listed. A missing or invalid key returns 401.
 
 ## 6. Chain verification
 
@@ -153,15 +158,27 @@ The prototype uses a single API project with layers separated by folders, plus a
 
 Built:
 
-- **Controllers:** `AuditEventsController` (write). It stays thin and only maps the result of the service to an HTTP status code.
+- **Controllers:** `AuditEventsController` (write) and `AuditEventsQueryController` (query). They stay thin and only map the result of the service to an HTTP status code.
 - **Filters:** an API key filter (401/403) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
 - **Interfaces:** the contracts for services and repositories, kept in one `Interfaces` folder.
-- **Services:** `AuditWriteService` holds the business logic: request validation, the duplicate decision, sequence assignment and hashing.
-- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock and the queries. The lock lives only on the write side.
+- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page.
+- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock and the queries. The lock lives only on the write side. `AuditReadRepository` only reads, applies the optional filters and returns one page. It does not take the chain lock.
 - **Hashing:** `CanonicalJson`, `EventHasher` and `CommonConstants`. They are the only place where hash input is built. The constants that are part of the hash (separator, timestamp format, genesis value) must never change.
 - **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes.
 - **Data:** the EF Core `DbContext`, the `AuditEvent` entity and migrations on PostgreSQL.
 
 Planned:
 
-- A read side with its own service and repository for query and chain verification. It will not take the chain lock.
+- Chain verification (`GET /audit/verify`), which will use the read side and not take the chain lock.
+
+### Trade-offs and limitations
+
+- Writes are serialized, which limits throughput (section 4).
+- Query pagination uses page numbers. On a very large table a high page number is slow, because the database reads the earlier rows and skips them. A cursor based on `sequence` would be faster.
+- There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`), so a query over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
+- Verification only validates hashes. It does not detect deletion of the last record(s), because nothing after them points back, and it does not detect a database administrator recomputing the whole chain. Signed checkpoints would address this but are not built.
+- `actorId` is supplied by the caller and is not verified, so a holder of the writer key can record events under any actor name.
+- Two shared API keys, no per-user identity.
+- Idempotency keys are stored with the record and never expire.
+- Payload shape is not validated per `eventType`.
+- A database administrator can still change data. The design makes this detectable, it does not make it impossible.
