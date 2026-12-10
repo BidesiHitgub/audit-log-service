@@ -13,10 +13,14 @@ public record QueryResult(
     int PageSize,
     IReadOnlyList<string>? Errors = null);
 
-/// <summary>
-/// 
-/// </summary>
+public record VerifyViolation(long Sequence, string Type);
+
+// RecordsChecked is the number of records that were found valid. FirstViolation is null when the chain is intact.
+public record VerifyResult(bool Intact, long RecordsChecked, VerifyViolation? FirstViolation);
+
 public interface IAuditReadService
 {
     Task<QueryResult> QueryAsync(AuditEventQuery query, CancellationToken ct = default);
+
+    Task<VerifyResult> VerifyAsync(CancellationToken ct = default);
 }

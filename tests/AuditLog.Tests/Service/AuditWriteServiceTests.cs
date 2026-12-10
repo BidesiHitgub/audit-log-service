@@ -17,10 +17,12 @@ namespace AuditLog.Tests.Service;
 public class AuditWriteServiceTests: IClassFixture<PostgresFixture>
 {
     private static readonly IConfiguration Config = new ConfigurationBuilder()
-        .AddInMemoryCollection(new Dictionary<string, string?> { ["Limits:MaxPayloadBytes"] = "65536" })
+        .AddInMemoryCollection(new Dictionary<string, string?> { ["Limits:MaxPayloadBytes"] = "65536", ["Security:ChainKey"] = Key })
         .Build();
 
     private readonly PostgresFixture _pg;
+    private const string Key = "test-chain-key";
+
 
     public AuditWriteServiceTests(PostgresFixture pg)
     {
@@ -55,7 +57,7 @@ public class AuditWriteServiceTests: IClassFixture<PostgresFixture>
         {
             Assert.Equal(expected++, r.Sequence);
             Assert.Equal(previous, r.PreviousHash);
-            Assert.Equal(EventHasher.RecordHash(r.Sequence, r.CreatedAt, r.ContentHash, r.PreviousHash), r.RecordHash);
+            Assert.Equal(EventHasher.RecordHash(Key, r.Sequence, r.CreatedAt, r.ContentHash, r.PreviousHash), r.RecordHash);
             previous = r.RecordHash;
         }
     }
@@ -152,5 +154,62 @@ public class AuditWriteServiceTests: IClassFixture<PostgresFixture>
 
         await using var db = _pg.NewDb();
         Assert.Equal(1, await db.AuditEvents.CountAsync());
+    }
+    [Fact]
+    public async Task Chain_head_follows_the_last_record_after_each_write()
+    {
+        for (var i = 1; i <= 3; i++)
+        {
+            await Write($"k{i}");
+            await using var db = _pg.NewDb();
+            var head = await db.ChainHeads.AsNoTracking().SingleAsync();
+            Assert.Equal(EventHasher.HeadHash(Key, i), head.Hash);
+        }
+    }
+
+    [Fact]
+    public async Task A_retry_does_not_change_the_chain_head()
+    {
+        await Write("k1");
+        await Write("k2");
+        await using var db1 = _pg.NewDb();
+        var before = (await db1.ChainHeads.AsNoTracking().SingleAsync()).Hash;
+
+        await Write("k2");   // the same key again
+
+        await using var db2 = _pg.NewDb();
+        Assert.Equal(before, (await db2.ChainHeads.AsNoTracking().SingleAsync()).Hash);
+    }
+
+    [Fact]
+    public async Task Parallel_writes_leave_the_head_at_the_last_sequence()
+    {
+        await Task.WhenAll(Enumerable.Range(1, 20).Select(i => Write($"key-{i}")));
+
+        await using var db = _pg.NewDb();
+        Assert.Equal(1, await db.ChainHeads.CountAsync());
+        Assert.Equal(EventHasher.HeadHash(Key, 20), (await db.ChainHeads.AsNoTracking().SingleAsync()).Hash);
+    }
+
+    [Fact]
+    public async Task Missing_chain_key_is_an_error_and_writes_nothing()
+    {
+        var noKey = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["Limits:MaxPayloadBytes"] = "65536" })
+            .Build();
+        await using var db = _pg.NewDb();
+        IAuditWriteService service = new AuditWriteService(new AuditRepository(db), noKey);
+        var request = new CreateAuditEventRequest
+        {
+            EventType = "USER_LOGIN",
+            ActorId = "ravi",
+            ResourceType = "CLIENT_ACCOUNT",
+            ResourceId = "ACC-123",
+            Payload = JsonSerializer.Deserialize<JsonElement>("{}")
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.WriteAsync("k1", request));
+
+        Assert.Equal(0, await db.AuditEvents.CountAsync());
     }
 }

@@ -17,6 +17,9 @@ public class AuditEventsQueryControllerTests
     {
         public Task<QueryResult> QueryAsync(AuditEventQuery query, CancellationToken ct = default) =>
             Task.FromResult(result);
+
+        public Task<VerifyResult> VerifyAsync(CancellationToken ct = default) =>
+    throw new NotSupportedException();
     }
 
     private static AuditEvent Sample() => new()

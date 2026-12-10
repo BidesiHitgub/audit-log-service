@@ -21,4 +21,7 @@ public class CommonConstants
     // Key of the database lock that serializes writes to the chain.
     // Every instance of the service must use the same number.
     public const long ChainLockKey = 727001;
+
+    // Not part of the hash. Name of the setting that holds the secret key.
+    public const string ChainKeySetting = "Security:ChainKey";
 }

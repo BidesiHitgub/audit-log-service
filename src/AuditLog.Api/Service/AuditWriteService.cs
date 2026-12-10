@@ -14,6 +14,10 @@ public class AuditWriteService(IAuditRepository repository, IConfiguration confi
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
 
+        var chainKey = config[CommonConstants.ChainKeySetting];
+        if (string.IsNullOrEmpty(chainKey))
+            throw new InvalidOperationException($"{CommonConstants.ChainKeySetting} is not configured.");
+
         // Business validation. The header check stays in the filter, because it is an HTTP concern.
         var errors = AuditEventRequestValidator.Validate(request, config.GetValue<int>("Limits:MaxPayloadBytes"));
         if (errors.Count > 0)
@@ -38,7 +42,7 @@ public class AuditWriteService(IAuditRepository repository, IConfiguration confi
         var sequence = (last?.Sequence ?? 0) + 1;
         var previousHash = last?.RecordHash ?? CommonConstants.Genesis;
         var createdAt = EventHasher.TruncateToMicroseconds(DateTime.UtcNow);
-        var recordHash = EventHasher.RecordHash(sequence, createdAt, contentHash, previousHash);
+        var recordHash = EventHasher.RecordHash(chainKey, sequence, createdAt, contentHash, previousHash);
 
         var entity = new AuditEvent
         {
@@ -56,6 +60,8 @@ public class AuditWriteService(IAuditRepository repository, IConfiguration confi
         };
 
         await repository.AddAsync(entity, ct);
+        // The bookmark is renewed in the same transaction and under the same lock as the record.
+        await repository.SetHeadAsync(EventHasher.HeadHash(chainKey, sequence), ct);
         await tx.CommitAsync(ct);
 
         return new WriteResult(WriteOutcome.Created, entity);

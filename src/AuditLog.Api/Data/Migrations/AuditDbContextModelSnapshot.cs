@@ -16,7 +16,7 @@ partial class AuditDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261209194723_InitialCreate";
+    public override string LastMigrationId => "20261210201757_AddChainHead";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -91,6 +91,26 @@ partial class AuditDbContextModelSnapshot : ModelSnapshot
                     .IsUnique();
 
                 b.ToTable("audit_events");
+            });
+
+        modelBuilder.Entity("AuditLog.Api.Data.ChainHead", b =>
+            {
+                b.Property<int>("Id")
+                    .HasColumnType("integer")
+                    .HasColumnName("id");
+
+                b.Property<string>("Hash")
+                    .IsRequired()
+                    .HasMaxLength(64)
+                    .HasColumnType("character varying(64)")
+                    .HasColumnName("hash");
+
+                b.HasKey("Id");
+
+                b.ToTable("chain_head", t =>
+                    {
+                        t.HasCheckConstraint("CK_chain_head_single_row", "id = 1");
+                    });
             });
 #pragma warning restore 612, 618
     }

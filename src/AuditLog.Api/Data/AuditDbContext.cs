@@ -9,6 +9,7 @@ namespace AuditLog.Api.Data;
 public class AuditDbContext(DbContextOptions<AuditDbContext> options) : DbContext(options)
 {
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
+    public DbSet<ChainHead> ChainHeads => Set<ChainHead>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -32,5 +33,13 @@ public class AuditDbContext(DbContextOptions<AuditDbContext> options) : DbContex
 
         // Duplicate protection: one idempotency key = one record.
         e.HasIndex(x => x.IdempotencyKey).IsUnique();
+
+        var h = modelBuilder.Entity<ChainHead>();
+
+        // The check constraint plus the primary key mean that the table can hold one row at most.
+        h.ToTable("chain_head", t => t.HasCheckConstraint("CK_chain_head_single_row", "id = 1"));
+        h.HasKey(x => x.Id);
+        h.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
+        h.Property(x => x.Hash).HasColumnName("hash").HasMaxLength(64);
     }
 }

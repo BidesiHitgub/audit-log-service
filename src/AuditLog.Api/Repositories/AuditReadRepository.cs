@@ -33,4 +33,21 @@ public class AuditReadRepository(AuditDbContext db) : IAuditReadRepository
 
         return await query.Skip(skip).Take(take).ToListAsync(ct);
     }
+
+    public async Task<ChainTip> GetTipAsync(CancellationToken ct = default)
+    {
+        var rows = await db.Database.SqlQuery<ChainTip>($"""
+            SELECT (SELECT max(sequence) FROM audit_events) AS "LastSequence",
+                   (SELECT hash FROM chain_head WHERE id = 1) AS "HeadHash"
+            """).ToListAsync(ct);
+        return rows.Single();
+    }
+
+    public async Task<IReadOnlyList<AuditEvent>> GetBatchAsync(
+        long afterSequence, long upToSequence, int take, CancellationToken ct = default) =>
+        await db.AuditEvents.AsNoTracking()
+            .Where(e => e.Sequence > afterSequence && e.Sequence <= upToSequence)
+            .OrderBy(e => e.Sequence)
+            .Take(take)
+            .ToListAsync(ct);
 }

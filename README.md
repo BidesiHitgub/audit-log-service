@@ -3,8 +3,8 @@
 A tamper-evident audit log service built with ASP.NET Core and PostgreSQL.
 Events are append-only and linked by a hash chain, so changes to past records can be detected.
 
-Status: work in progress. The write endpoint (`POST /audit/events`) and the query endpoint
-(`GET /audit/events`) work. The verify endpoint is being added.
+Status: the write (`POST /audit/events`), query (`GET /audit/events`) and verify (`GET /audit/verify`)
+endpoints work. Retention, redaction, export and compliance reporting are being added.
 
 ## Requirements
 
@@ -150,6 +150,57 @@ An empty `items` list means there are no more records. There is no total count, 
 | 400 | A parameter is not valid. The response lists the problems in `errors` |
 | 401 | `X-Api-Key` missing or invalid |
 
+## Verify the chain
+
+`GET /audit/verify`
+
+Send `X-Api-Key` with a reader key or a writer key. The endpoint walks the whole chain and reports whether it is intact.
+
+```
+curl.exe http://localhost:5052/audit/verify -H "X-Api-Key: dev-reader-key"
+```
+
+Response when the chain is intact:
+
+```json
+{
+  "intact": true,
+  "recordsChecked": 3,
+  "firstViolation": null
+}
+```
+
+Response when a record was changed directly in the database:
+
+```json
+{
+  "intact": false,
+  "recordsChecked": 2,
+  "firstViolation": { "sequence": 3, "type": "CONTENT_HASH_MISMATCH" }
+}
+```
+
+The status is 200 in both cases. `recordsChecked` is the number of records found valid before the first problem.
+
+| Violation type | Meaning |
+|---|---|
+| `SEQUENCE_GAP` | A record is missing or was inserted: the sequence number is not the expected one |
+| `PREVIOUS_HASH_MISMATCH` | The link to the previous record is broken |
+| `CONTENT_HASH_MISMATCH` | The fields of the event were changed |
+| `RECORD_HASH_MISMATCH` | The hash of the record does not match (for example the time was changed, or the record was rebuilt without the secret key) |
+| `CHAIN_HEAD_MISMATCH` | The end of the chain does not match the chain head, for example the last record was deleted |
+
+To try it, change a record in the database and verify again:
+
+```
+docker compose exec db psql -U auditlog -d auditlog -c "UPDATE audit_events SET actor_id = 'hacker' WHERE sequence = 3;"
+```
+
+| Status | Meaning |
+|---|---|
+| 200 | The check ran. The body says whether the chain is intact |
+| 401 | `X-Api-Key` missing or invalid |
+
 ## Run the tests
 
 ```
@@ -172,6 +223,11 @@ Docker must be running. The integration tests start their own PostgreSQL contain
 
 The keys and the database password in this repository are demo values for local development only.
 Outside Development no keys are configured, so every request returns 401 until real keys are set.
+
+`Security:ChainKey` is required: the service does not start without it. The demo key in
+`appsettings.Development.json` is public and must not be used anywhere else. Do not change the key
+after records exist, because every existing record would fail verification. If you used an older
+version of this project, clear the table first (`TRUNCATE TABLE audit_events, chain_head;`).
 
 ## Database
 

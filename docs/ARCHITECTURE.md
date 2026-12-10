@@ -18,7 +18,14 @@ The service stores an append-only history of events in one PostgreSQL table. Eac
 | createdAt | timestamptz | Server | Time the record was saved. |
 | contentHash | text (64 hex chars) | Server | Hash of the event content. Used to check whether a repeated key carries the same data. |
 | previousHash | text (64 hex chars) | Server | recordHash of the previous record. The first record uses a defined genesis value. |
-| recordHash | text (64 hex chars) | Server | Hash of this record, which links it into the chain. The exact formula is defined in the next section. |
+| recordHash | text (64 hex chars) | Server | Keyed hash (HMAC) of this record, which links it into the chain. Without the secret key a changed record cannot get a valid value. The formula is defined in section 2. |
+
+### Table: chain_head
+
+| Column | Type (PostgreSQL) | Set by | Purpose |
+|---|---|---|---|
+| id | integer, primary key, always 1 | Server | A check constraint (`id = 1`) lets the table hold one row at most. |
+| hash | text (64 hex chars) | Server | Keyed hash (HMAC) of the latest sequence. It is replaced in the same transaction as every new record. Verification compares it with the end of the chain, so a deleted last record is found. |
 
 ### Decisions
 
@@ -27,25 +34,29 @@ The service stores an append-only history of events in one PostgreSQL table. Eac
 - **Append-only:** The API only offers add (POST) and read (GET). There is no update or delete endpoint.
 - **Sequence:** The service assigns it inside a locked transaction as last sequence + 1. It does not use database auto-increment, because a failed insert can still consume a number and leave a gap that would look like tampering.
 - **Duplicate key:** `idempotencyKey` has a unique constraint. If two requests with the same key arrive together, only one insert succeeds and the other returns the existing record.
+- - **Chain head:** A second table with one row remembers the latest sequence as a keyed hash. It is updated under the same lock and in the same transaction as the record, so the two never disagree. Limitation: someone who saved an older head can delete the last record and put the old head back.
 
 ## 2. Hash chain design
 
 ### Algorithm
 
-SHA-256, written as 64 lowercase hex characters. It is a standard algorithm and is built into .NET.
+SHA-256, written as 64 lowercase hex characters. `contentHash` is a plain SHA-256. `recordHash` and the chain head are HMAC-SHA256, which means SHA-256 mixed with a secret key. Both are standard algorithms and are built into .NET.
 
 ### Formulas
 
 ```
 contentHash = SHA256( canonicalJson({ eventType, actorId, resourceType, resourceId, payload }) )
 
-recordHash  = SHA256( sequence | createdAt | contentHash | previousHash )
+recordHash  = HMAC-SHA256( chainKey, sequence | createdAt | contentHash | previousHash )
+
+headHash    = HMAC-SHA256( chainKey, "head" | latestSequence )
 ```
 
 - `canonicalJson` is defined in section 3.
 - The fields of `recordHash` are joined with `|` in exactly this order.
 - `createdAt` is formatted as UTC ISO 8601 with exactly 6 fractional digits. PostgreSQL stores microseconds while .NET keeps 7 digits, so the value is truncated before hashing. The value hashed at write time is then identical to the value read back during verification.
 - `previousHash` of record N is the `recordHash` of record N-1.
+- `chainKey` is a secret that comes from configuration (`Security:ChainKey`), not from the database.
 
 ### Genesis value
 
@@ -53,8 +64,16 @@ The first record uses `previousHash` = 64 zeros. It has the same length as a rea
 
 ### Why two hashes
 
-- `contentHash` excludes `createdAt`, so a retry of the same event gives the same value. This is how a repeated Idempotency-Key with the same data (200) is told apart from different data (409).
-- `recordHash` includes `sequence` and `createdAt`, so changing the order or the time, or removing a record, breaks the chain.
+- `contentHash` is plain and excludes `createdAt`, so a retry of the same event gives the same value. This is how a repeated Idempotency-Key with the same data (200) is told apart from different data (409).
+- `recordHash` includes `sequence` and `createdAt`, so changing the order or the time, or removing a record, breaks the chain. It is keyed, so someone without the key cannot change a record and recompute the hashes after it. The hash formula is not secret, and without a key a database administrator could rebuild the whole chain.
+
+### The chain head
+
+A table `chain_head` always holds exactly one row, with `headHash` for the latest sequence. It is updated in the same transaction and under the same lock as every new record. Verification compares it with the end of the chain. A deleted last record is found this way, because nothing after it points back, but the head still remembers it. The word `"head"` in the formula keeps a head value from ever being equal to a record hash.
+
+### The secret key
+
+The service does not start, write or verify when the key is not configured. The key must not change, because every existing `recordHash` was made with it, and a new key would make every record fail verification. Key rotation is not supported.
 
 ### Where the format lives
 
@@ -135,7 +154,9 @@ There is no update or delete endpoint.
 
 ## 6. Chain verification
 
-`GET /audit/verify` walks the chain from the first record to the last record that existed when the call started. Records are read in batches (size from configuration), so memory use stays flat on large tables. Only the previous record's hash is carried between batches.
+`GET /audit/verify` can be called with a reader key or a writer key. It reads the end of the chain (the last sequence and the chain head) in one statement, so both belong to the same moment. Records added while the check runs are not part of it, and cannot cause a false result.
+
+The chain is read from the first record to that last sequence, in batches (size from configuration), so memory use stays flat on large tables. Only the `recordHash` of the previous record is carried from one batch to the next.
 
 For each record the checks run in this order, and the first failure stops the walk:
 
@@ -144,11 +165,25 @@ For each record the checks run in this order, and the first failure stops the wa
 | `SEQUENCE_GAP` | The sequence number is not previous + 1 (a record was removed or inserted). |
 | `PREVIOUS_HASH_MISMATCH` | `previousHash` is not the previous record's `recordHash`. |
 | `CONTENT_HASH_MISMATCH` | The recomputed `contentHash` differs from the stored one (event fields changed). |
-| `RECORD_HASH_MISMATCH` | The recomputed `recordHash` differs from the stored one. |
+| `RECORD_HASH_MISMATCH` | The recomputed keyed `recordHash` differs from the stored one. |
 
-Response: `{ intact, recordsChecked, firstViolation: { sequence, type } }`.
+After the walk, the end of the chain is compared with the chain head:
 
-If someone changes a record and also recomputes its hashes, the next record's `previousHash` no longer matches, so the break is reported at the following sequence number.
+| Violation type | Meaning |
+|---|---|
+| `CHAIN_HEAD_MISMATCH` | The head does not match the last sequence, or the head row is missing. A deleted last record is found this way. |
+
+Response: `{ intact, recordsChecked, firstViolation: { sequence, type } }`. The status is 200 in both cases, because the check itself worked. `recordsChecked` is the number of records found valid before the first problem. For `CHAIN_HEAD_MISMATCH` the `sequence` is the last sequence found in the table, or 0 when the table is empty.
+
+If someone changes a record and also recomputes its hashes, the keyed `recordHash` cannot be made without the secret key, so the change is reported at that record. If the key is known, the next record's `previousHash` no longer matches, so the break is reported at the following sequence number.
+
+The service does not verify, write or start when `Security:ChainKey` is not configured.
+
+Not detected:
+
+- Someone who knows the secret key can rewrite the chain and the head.
+- Someone who saved an older head can delete the last record and put the old head back.
+- A change to `idempotencyKey`, because it is not part of the hash.
 
 ## 7. Components, trade-offs and limitations
 
@@ -156,27 +191,26 @@ If someone changes a record and also recomputes its hashes, the next record's `p
 
 The prototype uses a single API project with layers separated by folders, plus a separate test project. This keeps the prototype simple, and the layers can be moved into libraries later.
 
-Built:
-
-- **Controllers:** `AuditEventsController` (write) and `AuditEventsQueryController` (query). They stay thin and only map the result of the service to an HTTP status code.
+- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query) and `AuditVerifyController` (verify). They stay thin and only map the result of the service to an HTTP status code.
 - **Filters:** an API key filter (401/403) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
 - **Interfaces:** the contracts for services and repositories, kept in one `Interfaces` folder.
-- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page.
-- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock and the queries. The lock lives only on the write side. `AuditReadRepository` only reads, applies the optional filters and returns one page. It does not take the chain lock.
+- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification.
+- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries and the chain head update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain and batches of records for verification. It does not take the chain lock.
 - **Hashing:** `CanonicalJson`, `EventHasher` and `CommonConstants`. They are the only place where hash input is built. The constants that are part of the hash (separator, timestamp format, genesis value) must never change.
+- **Verification:** `ChainChecker` checks one record, and `ViolationType` lists the violation types.
 - **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes.
-- **Data:** the EF Core `DbContext`, the `AuditEvent` entity and migrations on PostgreSQL.
-
-Planned:
-
-- Chain verification (`GET /audit/verify`), which will use the read side and not take the chain lock.
+- **Data:** the EF Core `DbContext`, the `AuditEvent` and `ChainHead` entities and migrations on PostgreSQL.
 
 ### Trade-offs and limitations
 
 - Writes are serialized, which limits throughput (section 4).
 - Query pagination uses page numbers. On a very large table a high page number is slow, because the database reads the earlier rows and skips them. A cursor based on `sequence` would be faster.
 - There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`), so a query over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
-- Verification only validates hashes. It does not detect deletion of the last record(s), because nothing after them points back, and it does not detect a database administrator recomputing the whole chain. Signed checkpoints would address this but are not built.
+- Verification reads the whole chain in one request, so on a very long chain it can be slow and may time out.
+- The secret key (`Security:ChainKey`) protects the chain against someone who does not have it. Someone who knows the key can rewrite the chain and the chain head.
+- Someone who saved an older chain head can delete the last record and put the old head back, and verification passes. Keeping the head outside the database would close this.
+- There is one secret key and no key rotation. A new key would make every existing record fail verification. The key in `appsettings.Development.json` is a public demo value and must not be used outside local development.
+- A change to `idempotencyKey` in the database is not detected, because it is not part of the hash.
 - `actorId` is supplied by the caller and is not verified, so a holder of the writer key can record events under any actor name.
 - Two shared API keys, no per-user identity.
 - Idempotency keys are stored with the record and never expire.

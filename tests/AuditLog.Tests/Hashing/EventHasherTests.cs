@@ -1,13 +1,12 @@
 ﻿using AuditLog.Api.Hashing;
 using AuditLog.Api.Helper;
-using System;
-using System.Collections.Generic;
-using System.Text;
+using Xunit;
 
 namespace AuditLog.Tests.Hashing;
 
 public class EventHasherTests
 {
+    private const string Key = "test-chain-key";
     private static readonly DateTime Time = new(2026, 12, 10, 10, 0, 0, DateTimeKind.Utc);
 
     [Fact]
@@ -35,17 +34,20 @@ public class EventHasherTests
             EventHasher.ContentHash("USER_LOGIN", "hacker", "CLIENT_ACCOUNT", "ACC-1", "{}"));
 
     [Fact]
-    public void Content_hash_is_64_lowercase_hex()
-    {
-        var h = EventHasher.ContentHash("USER_LOGIN", "ravi", "CLIENT_ACCOUNT", "ACC-1", "{}");
-        Assert.Matches("^[0-9a-f]{64}$", h);
-    }
+    public void Content_hash_is_64_lowercase_hex() =>
+        Assert.Matches("^[0-9a-f]{64}$",
+            EventHasher.ContentHash("USER_LOGIN", "ravi", "CLIENT_ACCOUNT", "ACC-1", "{}"));
+
+    [Fact]
+    public void Record_hash_is_64_lowercase_hex() =>
+        Assert.Matches("^[0-9a-f]{64}$",
+            EventHasher.RecordHash(Key, 1, Time, "c", CommonConstants.Genesis));
 
     [Fact]
     public void Record_hash_is_stable_for_same_input() =>
         Assert.Equal(
-            EventHasher.RecordHash(1, Time, "c", CommonConstants.Genesis),
-            EventHasher.RecordHash(1, Time, "c", CommonConstants.Genesis));
+            EventHasher.RecordHash(Key, 1, Time, "c", CommonConstants.Genesis),
+            EventHasher.RecordHash(Key, 1, Time, "c", CommonConstants.Genesis));
 
     [Theory]
     [InlineData(2, "c", "p")]          // different sequence
@@ -53,18 +55,38 @@ public class EventHasherTests
     [InlineData(1, "c", "other")]      // different previousHash
     public void Record_hash_changes_when_any_input_changes(long sequence, string content, string previous)
     {
-        var baseline = EventHasher.RecordHash(1, Time, "c", "p");
-        Assert.NotEqual(baseline, EventHasher.RecordHash(sequence, Time, content, previous));
+        var baseline = EventHasher.RecordHash(Key, 1, Time, "c", "p");
+        Assert.NotEqual(baseline, EventHasher.RecordHash(Key, sequence, Time, content, previous));
     }
 
     [Fact]
     public void Record_hash_changes_when_time_changes() =>
         Assert.NotEqual(
-            EventHasher.RecordHash(1, Time, "c", "p"),
-            EventHasher.RecordHash(1, Time.AddTicks(10), "c", "p"));
+            EventHasher.RecordHash(Key, 1, Time, "c", "p"),
+            EventHasher.RecordHash(Key, 1, Time.AddTicks(10), "c", "p"));
+
+    [Fact]
+    public void Record_hash_changes_when_the_key_changes() =>
+        Assert.NotEqual(
+            EventHasher.RecordHash("key-one", 1, Time, "c", "p"),
+            EventHasher.RecordHash("key-two", 1, Time, "c", "p"));
 
     [Fact]
     public void Record_hash_rejects_non_utc_time() =>
         Assert.Throws<ArgumentException>(() =>
-            EventHasher.RecordHash(1, new DateTime(2026, 12, 10, 10, 0, 0, DateTimeKind.Unspecified), "c", "p"));
+            EventHasher.RecordHash(Key, 1, new DateTime(2026, 12, 10, 10, 0, 0, DateTimeKind.Unspecified), "c", "p"));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public void Record_hash_rejects_an_empty_key(string? key) =>
+        Assert.ThrowsAny<ArgumentException>(() => EventHasher.RecordHash(key!, 1, Time, "c", "p"));
+
+    [Fact]
+    public void Head_hash_is_stable_and_follows_the_sequence_and_the_key()
+    {
+        Assert.Equal(EventHasher.HeadHash(Key, 5), EventHasher.HeadHash(Key, 5));
+        Assert.NotEqual(EventHasher.HeadHash(Key, 5), EventHasher.HeadHash(Key, 4));
+        Assert.NotEqual(EventHasher.HeadHash("key-one", 5), EventHasher.HeadHash("key-two", 5));
+    }
 }

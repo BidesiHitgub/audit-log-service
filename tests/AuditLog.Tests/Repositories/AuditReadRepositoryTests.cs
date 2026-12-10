@@ -15,8 +15,12 @@ namespace AuditLog.Tests.Repositories;
 public class AuditReadRepositoryTests : IClassFixture<PostgresFixture>
 {
     private static readonly IConfiguration Config = new ConfigurationBuilder()
-        .AddInMemoryCollection(new Dictionary<string, string?> { ["Limits:MaxPayloadBytes"] = "65536" })
-        .Build();
+    .AddInMemoryCollection(new Dictionary<string, string?>
+    {
+        ["Limits:MaxPayloadBytes"] = "65536",
+        ["Security:ChainKey"] = "test-chain-key"
+    })
+    .Build();
 
     private static readonly AuditEventFilter NoFilter = new(null, null, null, null, null, null);
 

@@ -16,4 +16,7 @@ public interface IAuditRepository
     Task<AuditEvent?> GetLastAsync(CancellationToken ct = default);
 
     Task AddAsync(AuditEvent entity, CancellationToken ct = default);
+
+    // Replaces the hash in the one-row chain_head table. Call it inside the append transaction.
+    Task SetHeadAsync(string hash, CancellationToken ct = default);
 }

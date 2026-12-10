@@ -1,4 +1,5 @@
 using AuditLog.Api.Data;
+using AuditLog.Api.Helper;
 using AuditLog.Api.Interface;
 using AuditLog.Api.Interfaces;
 using AuditLog.Api.Repositories;
@@ -21,6 +22,9 @@ builder.Services.AddScoped<IAuditReadRepository, AuditReadRepository>();
 builder.Services.AddScoped<IAuditReadService, AuditReadService>();
 
 var app = builder.Build();
+// Without the secret key nothing can be written or verified, so the service refuses to start.
+if (string.IsNullOrEmpty(app.Configuration[CommonConstants.ChainKeySetting]))
+    throw new InvalidOperationException($"{CommonConstants.ChainKeySetting} is not configured.");
 using (var scope = app.Services.CreateScope())
 {
     scope.ServiceProvider.GetRequiredService<AuditDbContext>().Database.Migrate();

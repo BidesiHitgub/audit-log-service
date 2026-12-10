@@ -137,3 +137,64 @@
 - Mitigation: The README tells clients to send a `Z`. Unit tests cover the three
   cases (UTC, offset, no zone). Rejecting a time with no zone would be stricter
   and is a possible change.
+
+  ### 7. Chain verification
+- Ambiguity: The spec asks for a `GET /audit/verify` endpoint that reports whether
+  the chain is intact and, if not, the first inconsistency and its type. It does
+  not say which kinds of violation exist, how a very long chain is read, or what
+  the endpoint returns when the chain is broken.
+
+- Assumption: Verification walks the chain from the first record in batches
+  (size from configuration), in order of `sequence`. Five violation types are
+  reported: `SEQUENCE_GAP`, `PREVIOUS_HASH_MISMATCH`, `CONTENT_HASH_MISMATCH`,
+  `RECORD_HASH_MISMATCH` and `CHAIN_HEAD_MISMATCH`. The first four are checked
+  record by record in this order. The walk stops at the first problem and returns
+  its `sequence` and type. After the walk, the end of the chain is compared with
+  the chain head (see the next entry). The response is 200 in both cases, and the
+  body says whether the chain is intact. Records added while the check runs are
+  not included. A reader key or a writer key can call it.
+
+- Reason: Reading in batches keeps memory use flat on a very large table. The
+  order of the checks reports the most basic problem first, for example a missing
+  record before a changed field. The response is 200 because the check itself
+  worked, and a broken chain is the answer to the question and not an error.
+
+- Risk: On a very long chain one request can take long and may time out. The
+  idempotency key is not part of the hash, so a change to it is not detected.
+
+- Mitigation: The batch size is a configuration value. The idempotency key is a
+  retry helper and not event content, and this is written down as a limitation
+  with a test that shows it.
+
+  ### 8. Protection against a database administrator
+- Ambiguity: A hash chain alone is not enough against someone with access to the
+  database. The hash formula is not secret, so such a person can change a record
+  and recompute every hash after it, and the chain still looks valid. Deleting the
+  last record leaves nothing that shows it was there. The spec does not say how far
+  the protection should go.
+
+- Assumption: `recordHash` is an HMAC-SHA256 made with a secret key that is kept
+  in the service configuration and not in the database. Without the key, a changed
+  or rebuilt record cannot get a valid `recordHash`. `contentHash` stays a plain
+  SHA-256, because a retry of the same event must give the same value. A second
+  table, `chain_head`, always holds exactly one row, with a keyed hash of the
+  latest sequence. It is updated in the same transaction and under the same lock as
+  every new record. Verification checks that the head matches the end of the
+  chain, so a deleted last record is found. The service refuses to start, write or
+  verify when the key is not configured.
+
+- Reason: The key is the one thing a database administrator does not have, so it
+  closes both gaps with little code: a rebuilt chain and a deleted last record.
+  Keeping `contentHash` plain keeps the duplicate check simple. A single row that
+  is replaced on every write is easy to explain and to test.
+
+- Risk: Someone who knows the key can rewrite the chain and the head. Someone who
+  saved an older head can delete the last record and put the old head back, which
+  passes the check. The demo key in this repository is public, so it only protects
+  nothing outside local development.
+
+- Mitigation: The key comes from configuration or the environment, and the
+  service does not start without it. Keeping the head outside the database, or
+  signing it with a key held by another service, would close the old-head case and
+  is a future improvement. Tests show both cases and are marked as known
+  limitations.

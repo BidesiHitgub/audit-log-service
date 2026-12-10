@@ -38,6 +38,13 @@ public class AuditReadServiceTests
             Take = take;
             return Task.FromResult<IReadOnlyList<AuditEvent>>([]);
         }
+
+        public Task<ChainTip> GetTipAsync(CancellationToken ct = default) =>
+    Task.FromResult(new ChainTip());
+
+        public Task<IReadOnlyList<AuditEvent>> GetBatchAsync(
+            long afterSequence, long upToSequence, int take, CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<AuditEvent>>([]);
     }
 
     private static async Task<(QueryResult Result, FakeRepository Repo)> Run(AuditEventQuery query)

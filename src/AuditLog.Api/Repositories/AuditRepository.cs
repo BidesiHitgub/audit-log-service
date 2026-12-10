@@ -35,6 +35,12 @@ namespace AuditLog.Api.Repositories
             await db.SaveChangesAsync(ct);
         }
 
+        public async Task SetHeadAsync(string hash, CancellationToken ct = default)
+        {
+            await db.Database.ExecuteSqlAsync(
+                $"INSERT INTO chain_head (id, hash) VALUES (1, {hash}) ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash", ct);
+        }
+
         // Wraps the EF transaction so the service does not depend on EF types.
         private sealed class EfTransaction(IDbContextTransaction tx) : IAuditTransaction
         {
