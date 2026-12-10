@@ -30,7 +30,7 @@ public class AuditDbContext(DbContextOptions<AuditDbContext> options) : DbContex
         e.Property(x => x.ContentHash).HasColumnName("content_hash").HasMaxLength(64);
         e.Property(x => x.PreviousHash).HasColumnName("previous_hash").HasMaxLength(64);
         e.Property(x => x.RecordHash).HasColumnName("record_hash").HasMaxLength(64);
-
+        e.Property(x => x.ArchivedAt).HasColumnName("archived_at").HasColumnType("timestamptz");
         // Duplicate protection: one idempotency key = one record.
         e.HasIndex(x => x.IdempotencyKey).IsUnique();
 

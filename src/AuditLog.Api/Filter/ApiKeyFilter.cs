@@ -1,10 +1,13 @@
-﻿using AuditLog.Api.Helper;
+﻿using AuditLog.Api.Hashing;
+using AuditLog.Api.Helper;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace AuditLog.Api.Filter;
+
+public enum ApiRole { Reader, Writer, Admin }
 
 // Usage: [RequireApiKey(ApiRole.Writer)] on a controller or action.
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
@@ -15,6 +18,7 @@ public class RequireApiKeyAttribute : TypeFilterAttribute
         Arguments = [role];
     }
 }
+
 public class ApiKeyFilter(ApiRole required, IConfiguration config) : IAuthorizationFilter
 {
     public void OnAuthorization(AuthorizationFilterContext context)
@@ -28,9 +32,10 @@ public class ApiKeyFilter(ApiRole required, IConfiguration config) : IAuthorizat
             return;
         }
 
-        if (required == ApiRole.Writer && actual != ApiRole.Writer)
+        // Any valid key can read. Writing needs the writer key and archiving needs the admin key.
+        if (required != ApiRole.Reader && actual != required)
         {
-            context.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);   // reader key on a write endpoint
+            context.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);
         }
     }
 
@@ -39,6 +44,7 @@ public class ApiKeyFilter(ApiRole required, IConfiguration config) : IAuthorizat
         if (provided.Length == 0) return null;
         if (Matches(provided, config["ApiKeys:Writer"])) return ApiRole.Writer;
         if (Matches(provided, config["ApiKeys:Reader"])) return ApiRole.Reader;
+        if (Matches(provided, config["ApiKeys:Admin"])) return ApiRole.Admin;
         return null;
     }
 

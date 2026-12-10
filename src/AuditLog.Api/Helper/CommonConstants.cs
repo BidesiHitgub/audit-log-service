@@ -1,6 +1,5 @@
 ﻿namespace AuditLog.Api.Helper;
 
-public enum ApiRole { Reader, Writer }
 public class CommonConstants
 {
 

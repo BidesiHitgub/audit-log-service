@@ -198,3 +198,34 @@
   signing it with a key held by another service, would close the old-head case and
   is a future improvement. Tests show both cases and are marked as known
   limitations.
+
+  ### 9. Retention
+- Ambiguity: The spec says that records older than a configurable window should
+  be archivable or soft-deletable, and that verification must not report a false
+  break for records that were archived on purpose. It does not say what archiving
+  means, who may start it, whether archived records can still be queried, or how
+  the window is counted.
+
+- Assumption: Archiving is a soft delete. The record stays in the table and only
+  its `archived_at` column is filled. A record is archived when its `createdAt` is
+  older than `Retention:Days` (365 by default, configurable). `POST
+  /audit/retention/run` starts it and needs a separate admin key. The admin key
+  cannot write events and the writer key cannot archive. Queries hide archived
+  records unless `includeArchived=true` is sent. Verification reads every record,
+  archived or not. `archived_at` is not part of any hash.
+
+- Reason: Because the record and its hashes stay where they are, the chain is
+  still complete, so verification has nothing to treat as a break. Archiving hides
+  data from normal queries, which is a bigger power than writing, so it gets its
+  own key. A run that a person starts is simple to explain and to test.
+
+- Risk: A soft delete does not remove the data, so it does not satisfy privacy
+  needs by itself (see the redaction entry). The `archived_at` flag is not covered
+  by the hash, so a change to it in the database is not detected. Retention does
+  not run on its own and does not leave an audit event of who archived what.
+  Anyone with the admin key can hide old records from queries.
+
+- Mitigation: Hiding is not deleting, and `includeArchived=true` always shows the
+  full history. The flag change is written down as a limitation with a test that
+  shows it. A scheduled run and an audit event for each archive run are future
+  improvements.

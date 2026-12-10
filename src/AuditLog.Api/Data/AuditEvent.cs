@@ -16,4 +16,5 @@ public class AuditEvent
     public required string ContentHash { get; set; }
     public required string PreviousHash { get; set; }
     public required string RecordHash { get; set; }
+    public DateTime? ArchivedAt { get; set; }
 }

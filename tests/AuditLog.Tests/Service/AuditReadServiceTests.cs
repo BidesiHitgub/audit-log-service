@@ -224,4 +224,18 @@ public class AuditReadServiceTests
         Assert.Equal("ACC-1", repo.Filter.ResourceId);
         Assert.Equal("USER_LOGIN", repo.Filter.EventType);
     }
+
+    [Fact]
+    public async Task Archived_records_are_hidden_by_default()
+    {
+        var (_, repo) = await Run(new AuditEventQuery());
+        Assert.False(repo.Filter!.IncludeArchived);
+    }
+
+    [Fact]
+    public async Task Include_archived_is_passed_to_the_repository()
+    {
+        var (_, repo) = await Run(new AuditEventQuery { IncludeArchived = true });
+        Assert.True(repo.Filter!.IncludeArchived);
+    }
 }

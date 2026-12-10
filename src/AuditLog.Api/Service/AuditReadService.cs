@@ -49,7 +49,8 @@ public class AuditReadService(IAuditReadRepository repository, IConfiguration co
             return new QueryResult(QueryOutcome.Invalid, null, page, pageSize, errors);
 
         var filter = new AuditEventFilter(
-            query.ActorId, query.ResourceType, query.ResourceId, query.EventType, from, to);
+    query.ActorId, query.ResourceType, query.ResourceId, query.EventType, from, to,
+    query.IncludeArchived ?? false);
 
         var items = await repository.QueryAsync(filter, descending, (page - 1) * pageSize, pageSize, ct);
         return new QueryResult(QueryOutcome.Ok, items, page, pageSize);

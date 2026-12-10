@@ -19,6 +19,7 @@ The service stores an append-only history of events in one PostgreSQL table. Eac
 | contentHash | text (64 hex chars) | Server | Hash of the event content. Used to check whether a repeated key carries the same data. |
 | previousHash | text (64 hex chars) | Server | recordHash of the previous record. The first record uses a defined genesis value. |
 | recordHash | text (64 hex chars) | Server | Keyed hash (HMAC) of this record, which links it into the chain. Without the secret key a changed record cannot get a valid value. The formula is defined in section 2. |
+| archivedAt | timestamptz, nullable | Server | Set when the record is archived by the retention run. It is empty for records that are still active. It is not part of any hash. |
 
 ### Table: chain_head
 
@@ -31,10 +32,11 @@ The service stores an append-only history of events in one PostgreSQL table. Eac
 
 - **Database:** PostgreSQL, run through Docker Compose. The connection string comes from configuration and the schema is created by EF Core migrations at startup, so the project runs on any machine without manual database setup. PostgreSQL supports transactions and row locking, which keep the chain consistent when writes arrive at the same time.
 - **Timestamp:** There is one timestamp, `createdAt`, and the server sets it. The caller's clock can be wrong or manipulated, so the audit trail relies on server time. Limitation: if an event happened earlier and is sent late, the record shows the time it was received, not the time it happened.
-- **Append-only:** The API only offers add (POST) and read (GET). There is no update or delete endpoint.
+- **Append-only:** No endpoint changes or deletes the content of a record. The only change the API can make to an existing record is the retention run, which fills `archivedAt`, and that column is not part of any hash.
 - **Sequence:** The service assigns it inside a locked transaction as last sequence + 1. It does not use database auto-increment, because a failed insert can still consume a number and leave a gap that would look like tampering.
 - **Duplicate key:** `idempotencyKey` has a unique constraint. If two requests with the same key arrive together, only one insert succeeds and the other returns the existing record.
 - - **Chain head:** A second table with one row remembers the latest sequence as a keyed hash. It is updated under the same lock and in the same transaction as the record, so the two never disagree. Limitation: someone who saved an older head can delete the last record and put the old head back.
+- **Retention:** Archiving is a soft delete. The record stays in the table and only `archivedAt` is filled, so the chain stays complete and verification reads every record. A record is archived when its `createdAt` is older than the configured window (`Retention:Days`, 365 by default). Limitation: `archivedAt` is not covered by any hash, so a change to it in the database is not detected.
 
 ## 2. Hash chain design
 
@@ -123,10 +125,15 @@ Inside the write service:
 | Endpoint | Who | Purpose |
 |---|---|---|
 | `POST /audit/events` | writer key | Add an event. Requires the `Idempotency-Key` header. |
-| `GET /audit/events` | reader or writer key | Query events with filters and pagination. |
-| `GET /audit/verify` | reader or writer key | Walk the full chain and report the result. |
+| `GET /audit/events` | reader, writer or admin key | Query events with filters and pagination. |
+| `GET /audit/verify` | reader, writer or admin key | Walk the full chain and report the result (section 6). |
+| `POST /audit/retention/run` | admin key | Archive the records that are older than the retention window. |
 
-There is no update or delete endpoint.
+No endpoint changes or deletes the content of a record. The only change the API makes to an existing record is the retention run, which fills `archivedAt`.
+
+### Authentication
+
+Three API keys from configuration, sent in the `X-Api-Key` header and compared in fixed time. A missing or invalid key returns 401. Any valid key can read. Writing needs the writer key and archiving needs the admin key, and any other valid key on those endpoints returns 403. The admin key cannot write events, and the writer key cannot archive.
 
 ### Write responses
 
@@ -136,21 +143,26 @@ There is no update or delete endpoint.
 | 200 | Same Idempotency-Key and same data, the original record is returned. |
 | 400 | Header missing, payload not a JSON object, payload above 64 KB, or a required field missing. |
 | 401 | API key missing or invalid. |
-| 403 | Reader key used to write. |
+| 403 | A key that is not the writer key was used to write. |
 | 409 | Same Idempotency-Key with different data. |
 
 ### Query
 
-`GET /audit/events` can be called with a reader key or a writer key. All parameters are optional.
+`GET /audit/events` can be called with any valid key. All parameters are optional.
 
 - Filters, any combination: `actorId`, `resourceType`, `resourceId`, `eventType`, `from`, `to`.
 - `from` and `to` apply to `createdAt`. `from` is inclusive and `to` is exclusive.
 - Times are UTC. A time without a zone is taken as UTC, because the server's own time zone would give different results on different machines. A time with an offset is converted to UTC.
 - If both `from` and `to` are sent, `from` must not be after `to` and the range must not be longer than 90 days (configurable). With only one of them, or none, the range is open.
+- Archived records are hidden unless `includeArchived=true` is sent. They carry `archivedAt` in the response.
 - Order is ascending by `sequence` by default, with an optional `order=desc`.
 - Pagination uses `page` (starting at 1) and `pageSize`. The default page size is 50 and the maximum is 100, both from configuration. A larger request is capped at the maximum.
 - The response has `items`, `page` and `pageSize`. There is no total count, so a client asks for the next page until the list is empty or shorter than `pageSize`.
 - An invalid parameter (`page` or `pageSize` below 1, an unknown `order`, a bad range) returns 400 with the problems listed. A missing or invalid key returns 401.
+
+### Retention
+
+`POST /audit/retention/run` archives every record whose `createdAt` is older than `Retention:Days` (365 by default, configurable) and returns how many were archived and the cutoff time. Archiving fills `archivedAt` and does not touch the content or the hashes, so verification still reads every record and the chain stays complete. It does not take the chain lock, because it never changes a record that a write depends on. Records inside the window are not changed, and a second run archives nothing new. A missing or invalid window is a configuration error. The responses are 200, 401 for a bad key and 403 for any valid key that is not the admin key.
 
 ## 6. Chain verification
 
@@ -191,11 +203,11 @@ Not detected:
 
 The prototype uses a single API project with layers separated by folders, plus a separate test project. This keeps the prototype simple, and the layers can be moved into libraries later.
 
-- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query) and `AuditVerifyController` (verify). They stay thin and only map the result of the service to an HTTP status code.
-- **Filters:** an API key filter (401/403) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
+- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query), `AuditVerifyController` (verify) and `AuditRetentionController` (archive). They stay thin and only map the result of the service to an HTTP status code.
+- **Filters:** an API key filter (401/403, with the reader, writer and admin roles) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
 - **Interfaces:** the contracts for services and repositories, kept in one `Interfaces` folder.
-- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification.
-- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries and the chain head update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain and batches of records for verification. It does not take the chain lock.
+- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification. `AuditRetentionService` works out the cutoff from the configured window and asks the repository to archive older records.
+- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries, the chain head update and the archive update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain and batches of records for verification. It does not take the chain lock.
 - **Hashing:** `CanonicalJson`, `EventHasher` and `CommonConstants`. They are the only place where hash input is built. The constants that are part of the hash (separator, timestamp format, genesis value) must never change.
 - **Verification:** `ChainChecker` checks one record, and `ViolationType` lists the violation types.
 - **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes.
@@ -205,14 +217,17 @@ The prototype uses a single API project with layers separated by folders, plus a
 
 - Writes are serialized, which limits throughput (section 4).
 - Query pagination uses page numbers. On a very large table a high page number is slow, because the database reads the earlier rows and skips them. A cursor based on `sequence` would be faster.
-- There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`), so a query over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
+- There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`, `archived_at`), so a query over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
 - Verification reads the whole chain in one request, so on a very long chain it can be slow and may time out.
+- Retention is a soft delete. It hides old records from queries but does not remove the data, so it does not meet a privacy need by itself.
+- The retention run does not start on its own, and it does not leave an audit event of who archived what.
+- `archivedAt` is not part of any hash, so a change to it in the database is not detected. Anyone with the admin key can hide old records from normal queries.
 - The secret key (`Security:ChainKey`) protects the chain against someone who does not have it. Someone who knows the key can rewrite the chain and the chain head.
 - Someone who saved an older chain head can delete the last record and put the old head back, and verification passes. Keeping the head outside the database would close this.
 - There is one secret key and no key rotation. A new key would make every existing record fail verification. The key in `appsettings.Development.json` is a public demo value and must not be used outside local development.
 - A change to `idempotencyKey` in the database is not detected, because it is not part of the hash.
 - `actorId` is supplied by the caller and is not verified, so a holder of the writer key can record events under any actor name.
-- Two shared API keys, no per-user identity.
+- Three shared API keys (reader, writer, admin), no per-user identity.
 - Idempotency keys are stored with the record and never expire.
 - Payload shape is not validated per `eventType`.
 - A database administrator can still change data. The design makes this detectable, it does not make it impossible.

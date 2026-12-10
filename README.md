@@ -3,8 +3,9 @@
 A tamper-evident audit log service built with ASP.NET Core and PostgreSQL.
 Events are append-only and linked by a hash chain, so changes to past records can be detected.
 
-Status: the write (`POST /audit/events`), query (`GET /audit/events`) and verify (`GET /audit/verify`)
-endpoints work. Retention, redaction, export and compliance reporting are being added.
+Status: the write (`POST /audit/events`), query (`GET /audit/events`), verify (`GET /audit/verify`)
+and retention (`POST /audit/retention/run`) endpoints work. Redaction, export and compliance reporting
+are being added.
 
 ## Requirements
 
@@ -60,6 +61,7 @@ Demo keys for local development (from `appsettings.Development.json`):
 |---|---|---|
 | Writer | `dev-writer-key` | Write and read |
 | Reader | `dev-reader-key` | Read only |
+| Admin | `dev-admin-key` | Read and archive old records. It cannot write events |
 
 Example body:
 
@@ -95,7 +97,7 @@ Responses:
 
 `GET /audit/events`
 
-Send `X-Api-Key` with a reader key or a writer key. All parameters are optional and can be combined.
+Send `X-Api-Key` with any valid key (reader, writer or admin). All parameters are optional and can be combined.
 
 | Parameter | Meaning |
 |---|---|
@@ -107,6 +109,7 @@ Send `X-Api-Key` with a reader key or a writer key. All parameters are optional 
 | `order` | `asc` (default) or `desc`, by sequence |
 | `page` | Page number, starting at 1 (default 1) |
 | `pageSize` | Records per page (default 50, maximum 100). A larger value is capped at 100 |
+| `includeArchived` | `true` to also return archived records. By default they are hidden |
 
 Times are UTC. Send them with a `Z`, for example `2026-12-10T00:00:00Z`.
 A time without a zone is treated as UTC. `from` and `to` filter on the time the server recorded the event.
@@ -134,7 +137,8 @@ Response:
       "createdAt": "2026-12-10T16:09:45.009558Z",
       "contentHash": "...",
       "previousHash": "...",
-      "recordHash": "..."
+      "recordHash": "...",
+      "archivedAt": null
     }
   ],
   "page": 1,
@@ -201,6 +205,36 @@ docker compose exec db psql -U auditlog -d auditlog -c "UPDATE audit_events SET 
 | 200 | The check ran. The body says whether the chain is intact |
 | 401 | `X-Api-Key` missing or invalid |
 
+## Archive old records
+
+`POST /audit/retention/run`
+
+Send `X-Api-Key` with the admin key. The endpoint archives every record that is older than the retention
+window (`Retention:Days`, 365 by default). Archiving is a soft delete: the record stays in the table and the
+chain stays complete, so verification still passes. Archived records are hidden from queries unless
+`includeArchived=true` is sent.
+
+```
+curl.exe -X POST http://localhost:5052/audit/retention/run -H "X-Api-Key: dev-admin-key"
+```
+
+Response:
+
+```json
+{
+  "archived": 7,
+  "cutoffUtc": "2025-12-11T10:00:00Z"
+}
+```
+
+| Status | Meaning |
+|---|---|
+| 200 | The run finished. `archived` is the number of records archived now |
+| 401 | `X-Api-Key` missing or invalid |
+| 403 | A valid key that is not the admin key |
+
+Archiving hides data, it does not delete it. To remove sensitive values from a record, redaction is used.
+
 ## Run the tests
 
 ```
@@ -220,6 +254,8 @@ Docker must be running. The integration tests start their own PostgreSQL contain
 | `Limits:DefaultPageSize` | Records per page when `pageSize` is not sent (default 50) |
 | `Limits:MaxPageSize` | Largest page size allowed (default 100) |
 | `Limits:MaxQueryRangeDays` | Longest `from` to `to` range allowed (default 90) |
+| `Retention:Days` | Records older than this many days are archived by the retention run (default 365) |
+| `ApiKeys:Admin` | Admin key for the retention run. Override with `ApiKeys__Admin` |
 
 The keys and the database password in this repository are demo values for local development only.
 Outside Development no keys are configured, so every request returns 401 until real keys are set.

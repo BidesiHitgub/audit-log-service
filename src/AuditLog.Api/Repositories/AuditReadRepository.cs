@@ -1,5 +1,4 @@
 ﻿using AuditLog.Api.Data;
-using AuditLog.Api.Interface;
 using AuditLog.Api.Interfaces;
 using Microsoft.EntityFrameworkCore;
 
@@ -26,6 +25,10 @@ public class AuditReadRepository(AuditDbContext db) : IAuditReadRepository
         if (filter.ToUtc is not null)
             query = query.Where(e => e.CreatedAt < filter.ToUtc);
 
+        // Archived records are hidden unless the client asks for them.
+        if (!filter.IncludeArchived)
+            query = query.Where(e => e.ArchivedAt == null);
+
         // Sequence is the order in which records were written.
         query = descending
             ? query.OrderByDescending(e => e.Sequence)
@@ -34,6 +37,7 @@ public class AuditReadRepository(AuditDbContext db) : IAuditReadRepository
         return await query.Skip(skip).Take(take).ToListAsync(ct);
     }
 
+    // The last sequence and the chain head, read in one statement so that both belong to the same moment.
     public async Task<ChainTip> GetTipAsync(CancellationToken ct = default)
     {
         var rows = await db.Database.SqlQuery<ChainTip>($"""
@@ -43,6 +47,7 @@ public class AuditReadRepository(AuditDbContext db) : IAuditReadRepository
         return rows.Single();
     }
 
+    // Verification reads every record, archived or not. Archiving must not break the chain.
     public async Task<IReadOnlyList<AuditEvent>> GetBatchAsync(
         long afterSequence, long upToSequence, int take, CancellationToken ct = default) =>
         await db.AuditEvents.AsNoTracking()

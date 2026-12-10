@@ -18,7 +18,8 @@ public class ApiKeyFilterTests
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ApiKeys:Writer"] = "w-key",
-                ["ApiKeys:Reader"] = "r-key"
+                ["ApiKeys:Reader"] = "r-key",
+                ["ApiKeys:Admin"] = "a-key"
             })
             .Build();
 
@@ -32,6 +33,9 @@ public class ApiKeyFilterTests
         return context;
     }
 
+    private static void AssertForbidden(AuthorizationFilterContext context) =>
+        Assert.Equal(403, Assert.IsType<StatusCodeResult>(context.Result).StatusCode);
+
     [Fact]
     public void Missing_key_returns_401() =>
         Assert.IsType<UnauthorizedResult>(Run(ApiRole.Reader, null).Result);
@@ -42,7 +46,7 @@ public class ApiKeyFilterTests
 
     [Fact]
     public void Reader_key_on_write_endpoint_returns_403() =>
-        Assert.Equal(403, Assert.IsType<StatusCodeResult>(Run(ApiRole.Writer, "r-key").Result).StatusCode);
+        AssertForbidden(Run(ApiRole.Writer, "r-key"));
 
     [Fact]
     public void Writer_key_on_write_endpoint_is_allowed() =>
@@ -55,4 +59,24 @@ public class ApiKeyFilterTests
     [Fact]
     public void Writer_key_on_read_endpoint_is_allowed() =>
         Assert.Null(Run(ApiRole.Reader, "w-key").Result);
+
+    [Fact]
+    public void Admin_key_on_admin_endpoint_is_allowed() =>
+        Assert.Null(Run(ApiRole.Admin, "a-key").Result);
+
+    [Fact]
+    public void Admin_key_on_read_endpoint_is_allowed() =>
+        Assert.Null(Run(ApiRole.Reader, "a-key").Result);
+
+    [Fact]
+    public void Writer_key_on_admin_endpoint_returns_403() =>
+        AssertForbidden(Run(ApiRole.Admin, "w-key"));
+
+    [Fact]
+    public void Reader_key_on_admin_endpoint_returns_403() =>
+        AssertForbidden(Run(ApiRole.Admin, "r-key"));
+
+    [Fact]
+    public void Admin_key_on_write_endpoint_returns_403() =>
+        AssertForbidden(Run(ApiRole.Writer, "a-key"));
 }
