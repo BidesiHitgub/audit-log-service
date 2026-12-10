@@ -42,6 +42,6 @@ public class AuditEventRequestValidatorTests
     {
         var (context, http) = Run(" abc-777 ");
         Assert.Null(context.Result);
-        Assert.Equal("abc-777", http.Items[CommonConstants.ItemKey]);
+        Assert.Equal("abc-777", http.Items[CommonConstants.IdempotencyKeyItem]);
     }
 }

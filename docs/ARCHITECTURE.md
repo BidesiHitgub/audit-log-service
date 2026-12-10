@@ -84,17 +84,20 @@ The same function is used when writing and when verifying. During verification t
 
 Problem: two requests arrive together, both read the same last record, and both create the next record from it. The chain would split in two.
 
-Write flow, inside one database transaction:
+Write flow:
 
-1. Validate the request (API key, Idempotency-Key header present, payload is an object up to 64 KB).
-2. Start the transaction and take a transaction-level advisory lock (`pg_advisory_xact_lock` with a fixed key). Only one write holds it at a time, the others wait.
-3. Look up the `idempotencyKey`. If it exists, compare `contentHash`: same returns 200 with the original record, different returns 409. The transaction ends here.
-4. Read the last record. `sequence` = last + 1, and `previousHash` = its `recordHash` (or the genesis value if the table is empty).
-5. Set `createdAt`, compute `contentHash` and `recordHash`, insert the row, commit. The lock is released on commit.
+Before the service (HTTP layer, in filters):
 
-Safety net: unique constraints on `sequence` and on `idempotencyKey`. If the lock logic ever had a bug, the database would refuse the second row with the same number, so the failure would be visible instead of silently splitting the chain.
+1. The API key filter returns 401 for a missing or invalid key and 403 for a reader key.
+2. The Idempotency-Key filter returns 400 when the header is missing.
 
-Trade-off: all writes run one after another, which limits throughput. This is acceptable for the prototype and keeps the chain simple to reason about and test.
+Inside the write service:
+
+3. Validate the request (required fields, payload is a JSON object up to 64 KB). If it is not valid, return 400. Otherwise compute `contentHash`.
+4. The repository starts a transaction and takes a transaction-level advisory lock (`pg_advisory_xact_lock` with a fixed key). Only one write holds it at a time, the others wait.
+5. Look up the `idempotencyKey`. If it exists, compare `contentHash`: same returns 200 with the original record, different returns 409. The transaction ends here.
+6. Read the last record. `sequence` = last + 1, and `previousHash` = its `recordHash` (or the genesis value if the table is empty).
+7. Set `createdAt`, compute `recordHash`, insert the row and commit. The lock is released on commit.
 
 ## 5. API design
 
@@ -146,18 +149,19 @@ If someone changes a record and also recomputes its hashes, the next record's `p
 
 ### Components
 
-- **Controllers:** audit events (write and query) and audit verify.
-- **Filters:** an API key filter (401/403) and an action filter that rejects a request without the `Idempotency-Key` header (400).
-- **Services:** write service (locked flow), query service, chain verifier.
-- **Helpers:** `CanonicalJson` and hash format constants. They are the only place where hash input is built.
-- **Data:** EF Core `DbContext` and migrations on PostgreSQL.
+The prototype uses a single API project with layers separated by folders, plus a separate test project. This keeps the prototype simple, and the layers can be moved into libraries later.
 
-### Trade-offs and limitations
+Built:
 
-- Writes are serialized, which limits throughput (section 4).
-- Verification only validates hashes. It does not detect deletion of the last record(s), because nothing after them points back, and it does not detect a database administrator recomputing the whole chain. Signed checkpoints would address this but are not built.
-- `actorId` is supplied by the caller and is not verified, so a holder of the writer key can record events under any actor name.
-- Two shared API keys, no per-user identity.
-- Idempotency keys are stored with the record and never expire.
-- Payload shape is not validated per `eventType`.
-- A database administrator can still change data. The design makes this detectable, it does not make it impossible.
+- **Controllers:** `AuditEventsController` (write). It stays thin and only maps the result of the service to an HTTP status code.
+- **Filters:** an API key filter (401/403) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
+- **Interfaces:** the contracts for services and repositories, kept in one `Interfaces` folder.
+- **Services:** `AuditWriteService` holds the business logic: request validation, the duplicate decision, sequence assignment and hashing.
+- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock and the queries. The lock lives only on the write side.
+- **Hashing:** `CanonicalJson`, `EventHasher` and `CommonConstants`. They are the only place where hash input is built. The constants that are part of the hash (separator, timestamp format, genesis value) must never change.
+- **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes.
+- **Data:** the EF Core `DbContext`, the `AuditEvent` entity and migrations on PostgreSQL.
+
+Planned:
+
+- A read side with its own service and repository for query and chain verification. It will not take the chain lock.

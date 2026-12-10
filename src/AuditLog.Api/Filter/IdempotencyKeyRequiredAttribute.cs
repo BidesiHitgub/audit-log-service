@@ -23,6 +23,6 @@ public class IdempotencyKeyRequiredAttribute: ActionFilterAttribute
             return;
         }
 
-        context.HttpContext.Items[CommonConstants.ItemKey] = key;
+        context.HttpContext.Items[CommonConstants.IdempotencyKeyItem] = key;
     }
 }

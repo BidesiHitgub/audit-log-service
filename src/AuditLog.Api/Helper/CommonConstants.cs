@@ -13,9 +13,12 @@ public class CommonConstants
     public const string Genesis = "0000000000000000000000000000000000000000000000000000000000000000";
     #endregion
 
+    // Not part of the hash. Safe to change.
     public const string ApiKeyHeader = "X-Api-Key";
-    // Not part of the hash, safe to change.
     public const string IdempotencyKeyHeader = "Idempotency-Key";
+    public const string IdempotencyKeyItem = "IdempotencyKey";
 
-    public const string ItemKey = "IdempotencyKey";
+    // Key of the database lock that serializes writes to the chain.
+    // Every instance of the service must use the same number.
+    public const long ChainLockKey = 727001;
 }

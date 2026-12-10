@@ -1,4 +1,7 @@
 using AuditLog.Api.Data;
+using AuditLog.Api.Interface;
+using AuditLog.Api.Repositories;
+using AuditLog.Api.Service;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -10,6 +13,9 @@ builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 builder.Services.AddDbContext<AuditDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("Default")));
+
+builder.Services.AddScoped<IAuditRepository, AuditRepository>();
+builder.Services.AddScoped<IAuditWriteService, AuditWriteService>();
 
 var app = builder.Build();
 using (var scope = app.Services.CreateScope())

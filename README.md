@@ -3,8 +3,8 @@
 A tamper-evident audit log service built with ASP.NET Core and PostgreSQL.
 Events are append-only and linked by a hash chain, so changes to past records can be detected.
 
-Status: work in progress. The project skeleton, database and first migration are in place.
-The write, query and verify APIs are being added.
+Status: work in progress. The write endpoint (`POST /audit/events`) works.
+The query and verify endpoints are being added.
 
 ## Requirements
 
@@ -42,13 +42,73 @@ The write, query and verify APIs are being added.
 
    Expected response: `{"status":"ok"}`
 
+## Write an event
+
+`POST /audit/events`
+
+Headers:
+
+| Header | Value |
+|---|---|
+| `X-Api-Key` | A writer key (see below) |
+| `Idempotency-Key` | Required. A unique value for each event, for example a GUID. Sending the same key again is treated as a retry |
+| `Content-Type` | `application/json` |
+
+Demo keys for local development (from `appsettings.Development.json`):
+
+| Role | Key | Allowed |
+|---|---|---|
+| Writer | `dev-writer-key` | Write and read |
+| Reader | `dev-reader-key` | Read only |
+
+Example body:
+
+```json
+{
+  "eventType": "USER_LOGIN",
+  "actorId": "ravi",
+  "resourceType": "CLIENT_ACCOUNT",
+  "resourceId": "ACC-123",
+  "payload": { "ip": "10.0.0.1" }
+}
+```
+
+Example request (save the body as `body.json`):
+
+```
+curl.exe -i -X POST http://localhost:5052/audit/events -H "X-Api-Key: dev-writer-key" -H "Idempotency-Key: demo-1" -H "Content-Type: application/json" --data-binary "@body.json"
+```
+
+Responses:
+
+| Status | Meaning |
+|---|---|
+| 201 | New record created |
+| 200 | Same `Idempotency-Key` and same data: the original record is returned |
+| 400 | `Idempotency-Key` header missing, a required field missing, or the payload is not a JSON object or is larger than 64 KB |
+| 401 | `X-Api-Key` missing or invalid |
+| 403 | A reader key was used to write |
+| 409 | Same `Idempotency-Key` with different data |
+
+## Run the tests
+
+```
+dotnet test src/AuditLog.slnx
+```
+
+Docker must be running. The integration tests start their own PostgreSQL container
+(Testcontainers), separate from the development database.
+
 ## Configuration
 
-The connection string is read from configuration (`ConnectionStrings:Default`).
-The default in `appsettings.Development.json` matches `docker-compose.yml`.
-To use another PostgreSQL, set the environment variable `ConnectionStrings__Default`.
+| Setting | Purpose |
+|---|---|
+| `ConnectionStrings:Default` | PostgreSQL connection. The default in `appsettings.Development.json` matches `docker-compose.yml`. Override with the environment variable `ConnectionStrings__Default` |
+| `ApiKeys:Writer`, `ApiKeys:Reader` | API keys. Override with `ApiKeys__Writer` and `ApiKeys__Reader` |
+| `Limits:MaxPayloadBytes` | Maximum payload size (default 65536) |
 
-The database user and password in `docker-compose.yml` are for local development only.
+The keys and the database password in this repository are demo values for local development only.
+Outside Development no keys are configured, so every request returns 401 until real keys are set.
 
 ## Database
 
