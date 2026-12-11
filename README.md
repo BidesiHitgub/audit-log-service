@@ -3,9 +3,9 @@
 A tamper-evident audit log service built with ASP.NET Core and PostgreSQL.
 Events are append-only and linked by a hash chain, so changes to past records can be detected.
 
-Status: the write (`POST /audit/events`), query (`GET /audit/events`), verify (`GET /audit/verify`)
-and retention (`POST /audit/retention/run`) endpoints work. Redaction, export and compliance reporting
-are being added.
+Status: the write (`POST /audit/events`), query (`GET /audit/events`), verify (`GET /audit/verify`),
+retention (`POST /audit/retention/run`) and redaction (`POST /audit/redact`) endpoints work.
+Export and compliance reporting are being added.
 
 ## Requirements
 
@@ -61,7 +61,7 @@ Demo keys for local development (from `appsettings.Development.json`):
 |---|---|---|
 | Writer | `dev-writer-key` | Write and read |
 | Reader | `dev-reader-key` | Read only |
-| Admin | `dev-admin-key` | Read and archive old records. It cannot write events |
+| Admin | `dev-admin-key` | Read, archive old records and redact values. It cannot write events |
 
 Example body:
 
@@ -77,6 +77,24 @@ Example body:
 
 Example request (save the body as `body.json`):
 
+To keep a value out of the chain, list its path in `sensitiveFields`. The payload then holds a commitment
+(`sha256:...`) in place of the real value, and the real value is stored apart, so it can be redacted later
+(see "Redact a sensitive value"). A path must lead to a string or a number in the payload. A path may not be
+empty or listed twice, and at most 20 paths are allowed.
+
+```json
+{
+  "eventType": "ACCOUNT_VIEWED",
+  "actorId": "ravi",
+  "resourceType": "CLIENT_ACCOUNT",
+  "resourceId": "ACC-123",
+  "payload": { "account": { "number": "1234567890" }, "ip": "10.0.0.1" },
+  "sensitiveFields": ["account.number"]
+}
+```
+
+A field that was not listed when the event was written cannot be redacted later.
+
 ```
 curl.exe -i -X POST http://localhost:5052/audit/events -H "X-Api-Key: dev-writer-key" -H "Idempotency-Key: demo-1" -H "Content-Type: application/json" --data-binary "@body.json"
 ```
@@ -87,7 +105,7 @@ Responses:
 |---|---|
 | 201 | New record created |
 | 200 | Same `Idempotency-Key` and same data: the original record is returned |
-| 400 | `Idempotency-Key` header missing, a required field missing, or the payload is not a JSON object or is larger than 64 KB |
+| 400 | `Idempotency-Key` header missing, a required field missing, the payload is not a JSON object or is larger than 64 KB, or a path in `sensitiveFields` is not valid |
 | 401 | `X-Api-Key` missing or invalid |
 | 403 | A reader key was used to write |
 | 409 | Same `Idempotency-Key` with different data |
@@ -145,6 +163,8 @@ Response:
   "pageSize": 10
 }
 ```
+
+For a field that was listed in `sensitiveFields`, the payload shows the commitment. No endpoint returns a real value.
 
 An empty `items` list means there are no more records. There is no total count, so keep asking for the next page until the list is empty or shorter than `pageSize`.
 
@@ -234,6 +254,40 @@ Response:
 | 403 | A valid key that is not the admin key |
 
 Archiving hides data, it does not delete it. To remove sensitive values from a record, redaction is used.
+
+## Redact a sensitive value
+
+`POST /audit/redact`
+
+Send `X-Api-Key` with the admin key. The endpoint removes the real value of a field that was listed in
+`sensitiveFields`. The record, its payload and its hashes do not change, so verification still passes.
+
+```
+curl.exe -X POST http://localhost:5052/audit/redact -H "X-Api-Key: dev-admin-key" -H "Content-Type: application/json" --data-binary "@redact.json"
+```
+
+Body (`redact.json`):
+
+```json
+{ "sequence": 4, "fieldPath": "account.number" }
+```
+
+Response:
+
+```json
+{ "status": "redacted" }
+```
+
+| Status | Meaning |
+|---|---|
+| 200 | `redacted`, or `alreadyRedacted` when the value was removed before |
+| 400 | `sequence` or `fieldPath` is missing or not valid |
+| 401 | `X-Api-Key` missing or invalid |
+| 403 | A valid key that is not the admin key |
+| 404 | No sensitive value was stored for this sequence and field |
+
+A redaction cannot be undone. Sending the original write request again after a redaction returns the
+original record, and the value is not stored again.
 
 ## Run the tests
 

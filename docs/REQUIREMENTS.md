@@ -229,3 +229,50 @@
   full history. The flag change is written down as a limitation with a test that
   shows it. A scheduled run and an audit event for each archive run are future
   improvements.
+
+  ### 10. Redaction of sensitive payload fields
+- Ambiguity: The spec says that some payload fields, for example account numbers,
+  must be removable for privacy reasons without breaking the hash chain. It does
+  not say which fields are sensitive, who decides that, what stays in the chain
+  after removal, who may redact, or whether a removed value can ever come back.
+
+- Assumption: The caller decides at write time. A write request may list
+  `sensitiveFields`, which are dot paths into the payload such as `account.number`
+  (at most 20, no empty path, no path twice, and each must lead to a string or a
+  number). For every such field the payload keeps a commitment and not the value:
+  `sha256:` followed by SHA-256 of salt, path and value. The salt is an HMAC of
+  the secret key, the idempotency key and the path, so a retry gives the same
+  commitment. The real value goes into a separate table, `sensitive_values`, in
+  the same transaction as the record. Both hashes of the record are made from the
+  payload with the commitments, so the chain never holds a real value.
+  `POST /audit/redact` with the admin key removes the real value for a sequence
+  and a path. The row stays and only gets a `redacted_at` time. Redacting twice
+  returns 200 and says it was already done. An unknown sequence or path returns
+  404, and a missing field returns 400. Verification is not changed. A retry of
+  the same request after redaction returns the original record and does not store
+  the value again. The API never returns a real value.
+
+- Reason: The hash covers the payload, so removing a value from the payload would
+  break the chain. If the payload holds only a commitment from the start, removing
+  the real value from another table changes nothing that was hashed, so the chain
+  stays valid and the privacy need is met. The salt makes the commitment hard to
+  guess for a value with few possibilities. Taking the salt from the key keeps a
+  retry equal to the first request, so it is not taken for a conflict. Letting the
+  caller name the fields keeps the service free of a fixed list that would differ
+  from one client to another.
+
+- Risk: A field that was stored in plain text cannot be redacted later without
+  breaking the chain, so a caller who forgets to list it has no way back. Until the
+  value is redacted it is stored in the database in plain text. A person who knows
+  the secret key and the idempotency key can recompute the salt and guess a value
+  with few possibilities, such as an account number, from its commitment. Only
+  strings and numbers can be redacted. The `redacted_at` time is not part of any
+  hash, so a change to it is not detected. Redaction cannot be undone.
+
+- Mitigation: The service refuses a request whose listed paths do not lead to a
+  value, so nothing is stored by mistake. Redaction needs the admin key, which is
+  separate from the writer key. The commitment alone does not show the value, and
+  the secret key is kept out of the database. The limits are written down as
+  limitations and tests show them. Storing the real values in another place, with
+  its own access rules, and a random salt that is kept in the sensitive table,
+  are future improvements.

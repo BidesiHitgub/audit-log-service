@@ -89,4 +89,53 @@ public class EventHasherTests
         Assert.NotEqual(EventHasher.HeadHash(Key, 5), EventHasher.HeadHash(Key, 4));
         Assert.NotEqual(EventHasher.HeadHash("key-one", 5), EventHasher.HeadHash("key-two", 5));
     }
+
+    // ---- commitment to a sensitive value ----
+
+    [Fact]
+    public void Commitment_has_the_prefix_and_64_lowercase_hex() =>
+        Assert.Matches("^sha256:[0-9a-f]{64}$",
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567890"));
+
+    [Fact]
+    public void Commitment_is_stable_for_the_same_input() =>
+        Assert.Equal(
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567890"),
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567890"));
+
+    [Fact]
+    public void Commitment_changes_when_the_value_changes() =>
+        Assert.NotEqual(
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567890"),
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567891"));
+
+    [Fact]
+    public void Commitment_changes_when_the_field_path_changes() =>
+        Assert.NotEqual(
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567890"),
+            EventHasher.Commitment(Key, "k1", "account.id", "1234567890"));
+
+    [Fact]
+    public void Commitment_changes_when_the_idempotency_key_changes() =>
+        Assert.NotEqual(
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567890"),
+            EventHasher.Commitment(Key, "k2", "account.number", "1234567890"));
+
+    [Fact]
+    public void Commitment_changes_when_the_secret_key_changes() =>
+        Assert.NotEqual(
+            EventHasher.Commitment("key-one", "k1", "account.number", "1234567890"),
+            EventHasher.Commitment("key-two", "k1", "account.number", "1234567890"));
+
+    [Fact]
+    public void Commitment_does_not_contain_the_real_value() =>
+        Assert.DoesNotContain("1234567890",
+            EventHasher.Commitment(Key, "k1", "account.number", "1234567890"));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(null)]
+    public void Commitment_rejects_an_empty_secret_key(string? key) =>
+        Assert.ThrowsAny<ArgumentException>(() =>
+            EventHasher.Commitment(key!, "k1", "account.number", "1234567890"));
 }

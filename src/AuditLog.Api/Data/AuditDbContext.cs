@@ -11,6 +11,8 @@ public class AuditDbContext(DbContextOptions<AuditDbContext> options) : DbContex
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
     public DbSet<ChainHead> ChainHeads => Set<ChainHead>();
 
+    public DbSet<SensitiveValue> SensitiveValues => Set<SensitiveValue>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         var e = modelBuilder.Entity<AuditEvent>();
@@ -41,5 +43,14 @@ public class AuditDbContext(DbContextOptions<AuditDbContext> options) : DbContex
         h.HasKey(x => x.Id);
         h.Property(x => x.Id).HasColumnName("id").ValueGeneratedNever();
         h.Property(x => x.Hash).HasColumnName("hash").HasMaxLength(64);
+
+        var s = modelBuilder.Entity<SensitiveValue>();
+
+        s.ToTable("sensitive_values");
+        s.HasKey(x => new { x.Sequence, x.FieldPath });
+        s.Property(x => x.Sequence).HasColumnName("sequence");
+        s.Property(x => x.FieldPath).HasColumnName("field_path");
+        s.Property(x => x.Value).HasColumnName("value");
+        s.Property(x => x.RedactedAt).HasColumnName("redacted_at").HasColumnType("timestamptz");
     }
 }

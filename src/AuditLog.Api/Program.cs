@@ -26,6 +26,7 @@ builder.Services.AddScoped<IAuditWriteService, AuditWriteService>();
 builder.Services.AddScoped<IAuditReadRepository, AuditReadRepository>();
 builder.Services.AddScoped<IAuditReadService, AuditReadService>();
 builder.Services.AddScoped<IAuditRetentionService, AuditRetentionService>();
+builder.Services.AddScoped<IAuditRedactionService, AuditRedactionService>();
 
 var app = builder.Build();
 

@@ -14,7 +14,7 @@ The service stores an append-only history of events in one PostgreSQL table. Eac
 | actorId | text | Caller | Who or what caused the event. |
 | resourceType | text | Caller | Type of the affected resource, for example CLIENT_ACCOUNT. |
 | resourceId | text | Caller | The specific resource affected, for example ACC-123. |
-| payload | jsonb | Caller | Event-specific detail as a JSON object (max 64 KB). |
+| payload | jsonb | Caller | Event-specific detail as a JSON object (max 64 KB). A field that the caller named in `sensitiveFields` holds a commitment (`sha256:...`) here, never the real value. |
 | createdAt | timestamptz | Server | Time the record was saved. |
 | contentHash | text (64 hex chars) | Server | Hash of the event content. Used to check whether a repeated key carries the same data. |
 | previousHash | text (64 hex chars) | Server | recordHash of the previous record. The first record uses a defined genesis value. |
@@ -28,15 +28,25 @@ The service stores an append-only history of events in one PostgreSQL table. Eac
 | id | integer, primary key, always 1 | Server | A check constraint (`id = 1`) lets the table hold one row at most. |
 | hash | text (64 hex chars) | Server | Keyed hash (HMAC) of the latest sequence. It is replaced in the same transaction as every new record. Verification compares it with the end of the chain, so a deleted last record is found. |
 
+### Table: sensitive_values
+
+| Column | Type (PostgreSQL) | Set by | Purpose |
+|---|---|---|---|
+| sequence | bigint, part of the primary key | Server | The record the value belongs to. |
+| fieldPath | text, part of the primary key | Server | Dot path into the payload, for example `account.number`. |
+| value | text, nullable | Server | The real value, kept apart from the chain. It is emptied when the value is redacted. |
+| redactedAt | timestamptz, nullable | Server | Set when the value was redacted. It is not part of any hash. |
+
 ### Decisions
 
 - **Database:** PostgreSQL, run through Docker Compose. The connection string comes from configuration and the schema is created by EF Core migrations at startup, so the project runs on any machine without manual database setup. PostgreSQL supports transactions and row locking, which keep the chain consistent when writes arrive at the same time.
 - **Timestamp:** There is one timestamp, `createdAt`, and the server sets it. The caller's clock can be wrong or manipulated, so the audit trail relies on server time. Limitation: if an event happened earlier and is sent late, the record shows the time it was received, not the time it happened.
-- **Append-only:** No endpoint changes or deletes the content of a record. The only change the API can make to an existing record is the retention run, which fills `archivedAt`, and that column is not part of any hash.
+- **Append-only:** No endpoint changes or deletes the content of a record. The API can change two things after a record is written, and neither is part of any hash: the retention run fills `archivedAt`, and a redaction empties a real value in `sensitive_values`. The record itself, its payload and its hashes never change.
 - **Sequence:** The service assigns it inside a locked transaction as last sequence + 1. It does not use database auto-increment, because a failed insert can still consume a number and leave a gap that would look like tampering.
 - **Duplicate key:** `idempotencyKey` has a unique constraint. If two requests with the same key arrive together, only one insert succeeds and the other returns the existing record.
 - - **Chain head:** A second table with one row remembers the latest sequence as a keyed hash. It is updated under the same lock and in the same transaction as the record, so the two never disagree. Limitation: someone who saved an older head can delete the last record and put the old head back.
 - **Retention:** Archiving is a soft delete. The record stays in the table and only `archivedAt` is filled, so the chain stays complete and verification reads every record. A record is archived when its `createdAt` is older than the configured window (`Retention:Days`, 365 by default). Limitation: `archivedAt` is not covered by any hash, so a change to it in the database is not detected.
+- - **Redaction:** The hashes are made from the payload with the commitments, and the real values live in `sensitive_values`, so removing a real value changes nothing that was hashed and the chain stays valid. The row of a redacted value stays, with `value` empty and `redactedAt` set, so it is visible that a redaction happened. Limitation: a field that was stored in plain text cannot be redacted later without breaking the chain.
 
 ## 2. Hash chain design
 
@@ -55,6 +65,7 @@ headHash    = HMAC-SHA256( chainKey, "head" | latestSequence )
 ```
 
 - `canonicalJson` is defined in section 3.
+- `payload` in `contentHash` is the payload as it is stored. A field that the caller named in `sensitiveFields` holds a commitment there (see below), so the hashes never depend on a real sensitive value.
 - The fields of `recordHash` are joined with `|` in exactly this order.
 - `createdAt` is formatted as UTC ISO 8601 with exactly 6 fractional digits. PostgreSQL stores microseconds while .NET keeps 7 digits, so the value is truncated before hashing. The value hashed at write time is then identical to the value read back during verification.
 - `previousHash` of record N is the `recordHash` of record N-1.
@@ -73,9 +84,21 @@ The first record uses `previousHash` = 64 zeros. It has the same length as a rea
 
 A table `chain_head` always holds exactly one row, with `headHash` for the latest sequence. It is updated in the same transaction and under the same lock as every new record. Verification compares it with the end of the chain. A deleted last record is found this way, because nothing after it points back, but the head still remembers it. The word `"head"` in the formula keeps a head value from ever being equal to a record hash.
 
+### Commitment to a sensitive value
+
+```
+salt       = HMAC-SHA256( chainKey, "salt" | idempotencyKey | fieldPath )
+commitment = "sha256:" + SHA256( salt | fieldPath | value )
+```
+
+- For every path in `sensitiveFields`, the service replaces the real value in the payload with its commitment before it computes any hash. The real value is stored in `sensitive_values` in the same transaction.
+- Redaction removes the real value from `sensitive_values`. The payload, with the commitment, and every hash stay as they were, so verification is not affected.
+- The salt comes from the secret key, the idempotency key and the path, and is not random. A retry of the same request then gives the same commitment and the same `contentHash`, so it is answered with 200 and not taken for a conflict. Two events with the same value get different commitments, because their idempotency keys differ.
+- The salt is not stored. Someone who knows the secret key and the idempotency key can compute it and guess a value with few possibilities, for example an account number. A database dump alone does not allow that.
+
 ### The secret key
 
-The service does not start, write or verify when the key is not configured. The key must not change, because every existing `recordHash` was made with it, and a new key would make every record fail verification. Key rotation is not supported.
+The service does not start, write or verify when the key is not configured. The key must not change, because every existing `recordHash` and every commitment was made with it, and a new key would make every existing record fail verification. Key rotation is not supported.
 
 ### Where the format lives
 
@@ -83,7 +106,7 @@ The timestamp format, the separator and the genesis value are constants in code,
 
 ### Not included in the hash
 
-`idempotencyKey` is a retry helper and not event content, so it is in neither hash.
+`idempotencyKey`, `archivedAt` and the contents of `sensitive_values` are in neither hash. `idempotencyKey` is a retry helper and not event content, `archivedAt` is a visibility flag, and the real sensitive values are kept apart from the chain on purpose.
 
 ## 3. Canonical JSON
 
@@ -128,20 +151,23 @@ Inside the write service:
 | `GET /audit/events` | reader, writer or admin key | Query events with filters and pagination. |
 | `GET /audit/verify` | reader, writer or admin key | Walk the full chain and report the result (section 6). |
 | `POST /audit/retention/run` | admin key | Archive the records that are older than the retention window. |
+| `POST /audit/redact` | admin key | Remove the real value of a sensitive field. |
 
-No endpoint changes or deletes the content of a record. The only change the API makes to an existing record is the retention run, which fills `archivedAt`.
+No endpoint changes or deletes the content of a record. After a record is written the API can change only two things, and neither is part of any hash: the retention run fills `archivedAt`, and a redaction empties a real value in `sensitive_values`.
 
 ### Authentication
 
-Three API keys from configuration, sent in the `X-Api-Key` header and compared in fixed time. A missing or invalid key returns 401. Any valid key can read. Writing needs the writer key and archiving needs the admin key, and any other valid key on those endpoints returns 403. The admin key cannot write events, and the writer key cannot archive.
+Three API keys from configuration, sent in the `X-Api-Key` header and compared in fixed time. A missing or invalid key returns 401. Any valid key can read. Writing needs the writer key, and archiving and redacting need the admin key. Any other valid key on those endpoints returns 403. The admin key cannot write events, and the writer key cannot archive or redact.
 
-### Write responses
+### Write
+
+The body has `eventType`, `actorId`, `resourceType`, `resourceId` and `payload`. It can also have `sensitiveFields`, a list of dot paths into the payload such as `account.number`. The real value of each listed field is kept apart from the chain, and the payload keeps a commitment in its place (section 2). A path must lead to a string or a number in the payload, a path may not be empty or listed twice, and at most 20 paths are allowed.
 
 | Status | Meaning |
 |---|---|
 | 201 | New record created. |
 | 200 | Same Idempotency-Key and same data, the original record is returned. |
-| 400 | Header missing, payload not a JSON object, payload above 64 KB, or a required field missing. |
+| 400 | Header missing, payload not a JSON object, payload above 64 KB, a required field missing, or a sensitive path that is not valid. |
 | 401 | API key missing or invalid. |
 | 403 | A key that is not the writer key was used to write. |
 | 409 | Same Idempotency-Key with different data. |
@@ -158,11 +184,26 @@ Three API keys from configuration, sent in the `X-Api-Key` header and compared i
 - Order is ascending by `sequence` by default, with an optional `order=desc`.
 - Pagination uses `page` (starting at 1) and `pageSize`. The default page size is 50 and the maximum is 100, both from configuration. A larger request is capped at the maximum.
 - The response has `items`, `page` and `pageSize`. There is no total count, so a client asks for the next page until the list is empty or shorter than `pageSize`.
+- The payload of a record shows the commitment for a sensitive field. No endpoint returns a real sensitive value.
 - An invalid parameter (`page` or `pageSize` below 1, an unknown `order`, a bad range) returns 400 with the problems listed. A missing or invalid key returns 401.
 
 ### Retention
 
 `POST /audit/retention/run` archives every record whose `createdAt` is older than `Retention:Days` (365 by default, configurable) and returns how many were archived and the cutoff time. Archiving fills `archivedAt` and does not touch the content or the hashes, so verification still reads every record and the chain stays complete. It does not take the chain lock, because it never changes a record that a write depends on. Records inside the window are not changed, and a second run archives nothing new. A missing or invalid window is a configuration error. The responses are 200, 401 for a bad key and 403 for any valid key that is not the admin key.
+
+### Redaction
+
+`POST /audit/redact` takes `sequence` and `fieldPath` and removes the real value of that sensitive field. The row in `sensitive_values` stays, with `value` empty and `redactedAt` set. It changes only that row, so the record, its payload and its hashes stay as they were, and verification is not affected. It does not take the chain lock.
+
+| Status | Meaning |
+|---|---|
+| 200 | The value was redacted, or it was redacted before (`redacted` or `alreadyRedacted`). |
+| 400 | `sequence` or `fieldPath` is missing or not valid. |
+| 401 | API key missing or invalid. |
+| 403 | A valid key that is not the admin key. |
+| 404 | No sensitive value was stored for this sequence and field. |
+
+A retry of a write request after the value was redacted returns the original record with 200, and the value is not stored again.
 
 ## 6. Chain verification
 
@@ -196,6 +237,7 @@ Not detected:
 - Someone who knows the secret key can rewrite the chain and the head.
 - Someone who saved an older head can delete the last record and put the old head back.
 - A change to `idempotencyKey`, because it is not part of the hash.
+- A change to `redactedAt`, or to the contents of `sensitive_values`, because they are not part of the hash.
 
 ## 7. Components, trade-offs and limitations
 
@@ -203,15 +245,16 @@ Not detected:
 
 The prototype uses a single API project with layers separated by folders, plus a separate test project. This keeps the prototype simple, and the layers can be moved into libraries later.
 
-- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query), `AuditVerifyController` (verify) and `AuditRetentionController` (archive). They stay thin and only map the result of the service to an HTTP status code.
+- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query), `AuditVerifyController` (verify), `AuditRetentionController` (archive) and `AuditRedactionController` (redact). They stay thin and only map the result of the service to an HTTP status code.
 - **Filters:** an API key filter (401/403, with the reader, writer and admin roles) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
 - **Interfaces:** the contracts for services and repositories, kept in one `Interfaces` folder.
-- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification. `AuditRetentionService` works out the cutoff from the configured window and asks the repository to archive older records.
-- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries, the chain head update and the archive update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain and batches of records for verification. It does not take the chain lock.
-- **Hashing:** `CanonicalJson`, `EventHasher` and `CommonConstants`. They are the only place where hash input is built. The constants that are part of the hash (separator, timestamp format, genesis value) must never change.
+- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the commitments for sensitive fields, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification. `AuditRetentionService` works out the cutoff from the configured window and asks the repository to archive older records. `AuditRedactionService` checks the request and asks the repository to remove a real value.
+- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries, the chain head update, the real sensitive values, the archive update and the redaction update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain and batches of records for verification. It does not take the chain lock.
+- **Hashing:** `CanonicalJson`, `EventHasher` (record hash, head hash and the commitment) and `CommonConstants`. They are the only place where hash input is built. The constants that are part of the hash (separator, timestamp format, genesis value) must never change.
+- **Redaction:** `SensitivePayload` reads the value at a dot path of the payload and replaces it with a commitment.
 - **Verification:** `ChainChecker` checks one record, and `ViolationType` lists the violation types.
 - **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes.
-- **Data:** the EF Core `DbContext`, the `AuditEvent` and `ChainHead` entities and migrations on PostgreSQL.
+- **Data:** the EF Core `DbContext`, the `AuditEvent`, `ChainHead` and `SensitiveValue` entities and migrations on PostgreSQL.
 
 ### Trade-offs and limitations
 
@@ -219,9 +262,13 @@ The prototype uses a single API project with layers separated by folders, plus a
 - Query pagination uses page numbers. On a very large table a high page number is slow, because the database reads the earlier rows and skips them. A cursor based on `sequence` would be faster.
 - There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`, `archived_at`), so a query over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
 - Verification reads the whole chain in one request, so on a very long chain it can be slow and may time out.
-- Retention is a soft delete. It hides old records from queries but does not remove the data, so it does not meet a privacy need by itself.
-- The retention run does not start on its own, and it does not leave an audit event of who archived what.
-- `archivedAt` is not part of any hash, so a change to it in the database is not detected. Anyone with the admin key can hide old records from normal queries.
+- Retention is a soft delete. It hides old records from queries but does not remove the data, so it does not meet a privacy need by itself. Redaction is meant for that.
+- The retention run does not start on its own, and it does not leave an audit event of who archived what. The same is true for a redaction.
+- `archivedAt` and `redactedAt` are not part of any hash, so a change to them in the database is not detected. Anyone with the admin key can hide old records from normal queries and remove real sensitive values.
+- A field must be named in `sensitiveFields` when the event is written. A field that was stored in plain text cannot be redacted later without breaking the chain.
+- Until a value is redacted, the real value is stored in plain text in `sensitive_values`, in the same database. Only strings and numbers can be redacted, and a redaction cannot be undone.
+- The salt of a commitment comes from the secret key, the idempotency key and the path, and is not stored. Someone who knows the key and the idempotency key can recompute it and guess a value with few possibilities, such as an account number. A random salt kept in the sensitive table would close this, but a retry would then need another way to tell that it is the same request.
+- After a redaction nobody can check a commitment against the real value, because the value is gone.
 - The secret key (`Security:ChainKey`) protects the chain against someone who does not have it. Someone who knows the key can rewrite the chain and the chain head.
 - Someone who saved an older chain head can delete the last record and put the old head back, and verification passes. Keeping the head outside the database would close this.
 - There is one secret key and no key rotation. A new key would make every existing record fail verification. The key in `appsettings.Development.json` is a public demo value and must not be used outside local development.

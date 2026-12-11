@@ -43,11 +43,28 @@ public class AuditRepository(AuditDbContext db) : IAuditRepository
             $"INSERT INTO chain_head (id, hash) VALUES (1, {hash}) ON CONFLICT (id) DO UPDATE SET hash = EXCLUDED.hash", ct);
     }
 
+    public async Task AddSensitiveValuesAsync(IReadOnlyList<SensitiveValue> values, CancellationToken ct = default)
+    {
+        if (values.Count == 0) return;
+        db.SensitiveValues.AddRange(values);
+        await db.SaveChangesAsync(ct);
+    }
+
     // It does not take the chain lock. It only changes the flag of old records, not new ones.
     public async Task<int> ArchiveOlderThanAsync(DateTime cutoffUtc, DateTime archivedAtUtc, CancellationToken ct = default) =>
         await db.AuditEvents
             .Where(e => e.ArchivedAt == null && e.CreatedAt < cutoffUtc)
             .ExecuteUpdateAsync(s => s.SetProperty(e => e.ArchivedAt, (DateTime?)archivedAtUtc), ct);
+
+    public async Task<int> RedactSensitiveValueAsync(long sequence, string fieldPath, DateTime redactedAtUtc, CancellationToken ct = default) =>
+    await db.SensitiveValues
+        .Where(v => v.Sequence == sequence && v.FieldPath == fieldPath && v.RedactedAt == null)
+        .ExecuteUpdateAsync(s => s
+            .SetProperty(v => v.Value, (string?)null)
+            .SetProperty(v => v.RedactedAt, (DateTime?)redactedAtUtc), ct);
+
+    public Task<bool> SensitiveValueExistsAsync(long sequence, string fieldPath, CancellationToken ct = default) =>
+        db.SensitiveValues.AsNoTracking().AnyAsync(v => v.Sequence == sequence && v.FieldPath == fieldPath, ct);
 
     // Wraps the EF transaction so the service does not depend on EF types.
     private sealed class EfTransaction(IDbContextTransaction tx) : IAuditTransaction

@@ -16,7 +16,7 @@ partial class AuditDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261210212038_AddArchivedAt";
+    public override string LastMigrationId => "20261210221844_AddSensitiveValues";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -115,6 +115,29 @@ partial class AuditDbContextModelSnapshot : ModelSnapshot
                     {
                         t.HasCheckConstraint("CK_chain_head_single_row", "id = 1");
                     });
+            });
+
+        modelBuilder.Entity("AuditLog.Api.Data.SensitiveValue", b =>
+            {
+                b.Property<long>("Sequence")
+                    .HasColumnType("bigint")
+                    .HasColumnName("sequence");
+
+                b.Property<string>("FieldPath")
+                    .HasColumnType("text")
+                    .HasColumnName("field_path");
+
+                b.Property<DateTime?>("RedactedAt")
+                    .HasColumnType("timestamptz")
+                    .HasColumnName("redacted_at");
+
+                b.Property<string>("Value")
+                    .HasColumnType("text")
+                    .HasColumnName("value");
+
+                b.HasKey("Sequence", "FieldPath");
+
+                b.ToTable("sensitive_values");
             });
 #pragma warning restore 612, 618
     }

@@ -41,6 +41,14 @@ public static class EventHasher
         HmacHex(chainKey, string.Join(
             CommonConstants.Separator, "head", sequence.ToString(CultureInfo.InvariantCulture)));
 
+    // A commitment to the real value of a sensitive field. The salt comes from the secret key, the
+    // idempotency key and the field path, so a retry of the same request gives the same commitment.
+    public static string Commitment(string chainKey, string idempotencyKey, string fieldPath, string value)
+    {
+        var salt = HmacHex(chainKey, string.Join(CommonConstants.Separator, "salt", idempotencyKey, fieldPath));
+        return "sha256:" + Sha256Hex(string.Join(CommonConstants.Separator, salt, fieldPath, value));
+    }
+
     private static string Sha256Hex(string text) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
