@@ -25,10 +25,12 @@
 - Ambiguity: The spec does not say who is allowed to write events and
   who is allowed to read them. It does not mention authentication at all.
 
-- Assumption: Two API keys are used, sent in the X-Api-Key header.
-  A writer key can add and read events. A reader key can only read.
-  A missing or invalid key returns 401. A valid reader key trying to
-  write returns 403.
+- Assumption: API keys are sent in the X-Api-Key header. There are four roles,
+  each with its own key. A writer key can add events and read. A reader key can
+  only read. An admin key can archive and redact but cannot write (entries 9 and
+  10). A regulator key works only on the compliance endpoint (entry 13). A
+  missing or invalid key returns 401. A valid key that is not allowed on an
+  endpoint returns 403.
 
 - Reason: An audit log holds sensitive data, and open access would let
   anyone add fake entries or read private records. API keys are simple
