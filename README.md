@@ -4,8 +4,8 @@ A tamper-evident audit log service built with ASP.NET Core and PostgreSQL.
 Events are append-only and linked by a hash chain, so changes to past records can be detected.
 
 Status: the write (`POST /audit/events`), query (`GET /audit/events`), verify (`GET /audit/verify`),
-retention (`POST /audit/retention/run`) and redaction (`POST /audit/redact`) endpoints work.
-Export and compliance reporting are being added.
+export (`GET /audit/export`), retention (`POST /audit/retention/run`) and redaction (`POST /audit/redact`)
+endpoints work. Compliance reporting is being added.
 
 ## Requirements
 
@@ -60,7 +60,7 @@ Demo keys for local development (from `appsettings.Development.json`):
 | Role | Key | Allowed |
 |---|---|---|
 | Writer | `dev-writer-key` | Write and read |
-| Reader | `dev-reader-key` | Read only |
+| Reader | `dev-reader-key` | Read only: query, verify and export |
 | Admin | `dev-admin-key` | Read, archive old records and redact values. It cannot write events |
 
 Example body:
@@ -289,6 +289,90 @@ Response:
 A redaction cannot be undone. Sending the original write request again after a redaction returns the
 original record, and the value is not stored again.
 
+## Export records
+
+`GET /audit/export`
+
+Send `X-Api-Key` with any valid key. Send exactly one of `resourceId` and `actorId`. The endpoint returns all
+records of that resource or actor as a bundle that the receiver can check without a database and without a
+secret key.
+
+```
+curl.exe "http://localhost:5052/audit/export?resourceId=ACC-123" -H "X-Api-Key: dev-reader-key" -o bundle.json
+```
+
+Quote the URL, because `&` has a special meaning in PowerShell. Archived records are included. A sensitive field
+shows its commitment and never its real value.
+
+Response (shortened):
+
+```json
+{
+  "format": "audit-export-v1",
+  "exportedAt": "2026-12-11T10:00:00.000000Z",
+  "scope": { "type": "resourceId", "value": "ACC-123" },
+  "recordCount": 1,
+  "records": [
+    {
+      "sequence": 4,
+      "eventType": "ACCOUNT_VIEWED",
+      "actorId": "ravi",
+      "resourceType": "CLIENT_ACCOUNT",
+      "resourceId": "ACC-123",
+      "payload": { "account": { "number": "sha256:..." }, "ip": "10.0.0.1" },
+      "createdAt": "2026-12-10T16:09:45.009558Z",
+      "contentHash": "...",
+      "previousHash": "...",
+      "recordHash": "...",
+      "exportHash": "..."
+    }
+  ],
+  "bundleHash": "..."
+}
+```
+
+| Status | Meaning |
+|---|---|
+| 200 | The bundle. A scope with no records gives a valid bundle with `recordCount` 0 |
+| 400 | Neither or both of `resourceId` and `actorId` were sent, or more than `Export:MaxRecords` records match |
+| 401 | `X-Api-Key` missing or invalid |
+
+### How a receiver checks a bundle
+
+All hashes below are SHA-256 written as 64 lowercase hex characters, and fields are joined with `|`. No secret key
+is needed. The same check is in the code as `BundleVerifier` (`src/AuditLog.Api/Export`).
+
+1. `format` must be `audit-export-v1`.
+2. Go through the records in order. The `sequence` must grow from record to record, and every record must belong
+   to the scope (its `resourceId` or `actorId` equals `scope.value`).
+3. Compute `contentHash` again: SHA-256 of the canonical JSON of the object with the keys `actorId`, `eventType`,
+   `payload`, `resourceId` and `resourceType`. Canonical JSON means that keys are sorted at every level, there is no
+   whitespace, arrays keep their order, and numbers are written in one normal form (`12.50` becomes `12.5`).
+   It must equal the `contentHash` of the record. The rules are in section 3 of `docs/ARCHITECTURE.md`.
+4. Compute the export chain. For the first record, `previousExportHash` is 64 zeros. Then
+   `exportHash = SHA256(previousExportHash | sequence | createdAt | contentHash | previousHash | recordHash)`,
+   using the text of each field as it is in the file. It must equal the `exportHash` of the record. The
+   `exportHash` of a record is the `previousExportHash` of the next one.
+5. `recordCount` must be the number of records.
+6. `bundleHash = SHA256(format | scope.type | scope.value | exportedAt | recordCount | lastExportHash)`, where
+   `lastExportHash` is the `exportHash` of the last record (64 zeros for an empty bundle). It must equal `bundleHash`.
+
+| Problem found | Meaning |
+|---|---|
+| `UNSUPPORTED_FORMAT` | The format name is not known |
+| `SEQUENCE_ORDER` | The sequences do not grow |
+| `SCOPE_MISMATCH` | A record does not belong to the scope |
+| `CONTENT_HASH_MISMATCH` | The fields of a record were changed |
+| `EXPORT_HASH_MISMATCH` | A record was changed, removed, added or moved |
+| `RECORD_COUNT_MISMATCH` | The count does not fit |
+| `BUNDLE_HASH_MISMATCH` | The scope, the time, the count or the last record do not fit |
+
+What this check cannot do: a bundle has no signature, so someone who changes a record and recomputes every hash
+makes a bundle that passes. The sender should give `bundleHash` to the receiver through another channel (for
+example in a message), and the receiver compares it with the file. The receiver also cannot know that a record of
+the scope was left out. `previousHash` and `recordHash` come from the main chain, which uses a secret key, so the
+receiver cannot check them. They are only covered by `exportHash`.
+
 ## Run the tests
 
 ```
@@ -309,6 +393,7 @@ Docker must be running. The integration tests start their own PostgreSQL contain
 | `Limits:MaxPageSize` | Largest page size allowed (default 100) |
 | `Limits:MaxQueryRangeDays` | Longest `from` to `to` range allowed (default 90) |
 | `Retention:Days` | Records older than this many days are archived by the retention run (default 365) |
+| `Export:MaxRecords` | Most records one export may hold (default 10000). A larger result returns 400 |
 | `ApiKeys:Admin` | Admin key for the retention run. Override with `ApiKeys__Admin` |
 
 The keys and the database password in this repository are demo values for local development only.

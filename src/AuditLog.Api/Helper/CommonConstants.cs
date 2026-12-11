@@ -23,4 +23,7 @@ public class CommonConstants
 
     // Not part of the hash. Name of the setting that holds the secret key.
     public const string ChainKeySetting = "Security:ChainKey";
+
+    // Part of the export hash. Never change it, or every bundle that was made before would fail its check.
+    public const string ExportFormat = "audit-export-v1";
 }

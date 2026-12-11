@@ -16,4 +16,8 @@ public interface IAuditReadRepository
     // Records with afterSequence < sequence <= upToSequence, in sequence order, up to `take`.
     Task<IReadOnlyList<AuditEvent>> GetBatchAsync(
         long afterSequence, long upToSequence, int take, CancellationToken ct = default);
+
+    // Records of one resource or one actor, archived ones included, in sequence order, up to `take`.
+    Task<IReadOnlyList<AuditEvent>> GetForExportAsync(
+        string? resourceId, string? actorId, int take, CancellationToken ct = default);
 }

@@ -45,6 +45,10 @@ public class AuditReadServiceTests
         public Task<IReadOnlyList<AuditEvent>> GetBatchAsync(
             long afterSequence, long upToSequence, int take, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<AuditEvent>>([]);
+
+        public Task<IReadOnlyList<AuditEvent>> GetForExportAsync(
+    string? resourceId, string? actorId, int take, CancellationToken ct = default) =>
+    Task.FromResult<IReadOnlyList<AuditEvent>>([]);
     }
 
     private static async Task<(QueryResult Result, FakeRepository Repo)> Run(AuditEventQuery query)

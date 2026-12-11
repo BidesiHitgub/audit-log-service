@@ -276,3 +276,52 @@
   limitations and tests show them. Storing the real values in another place, with
   its own access rules, and a random salt that is kept in the sensitive table,
   are future improvements.
+
+  ### 11. Export of the records of one resource or one actor
+- Ambiguity: The spec asks for an endpoint that exports all records of a
+  `resourceId` or an `actorId` as a self-contained bundle, with enough chain
+  metadata for the receiver to check on its own that the records were not changed
+  since the export. It does not say whether both can be sent, what happens with
+  archived or redacted records, how large a bundle may be, who may export, what the
+  receiver needs to check it, or how far that check can go.
+
+- Assumption: `GET /audit/export` takes exactly one of `resourceId` and
+  `actorId`. Sending both or none returns 400. Any valid key can export, because an
+  export only reads. Archived records are included, because an export is meant for
+  audit and the history must be complete. A real sensitive value is never included,
+  only its commitment. At most `Export:MaxRecords` (10000 by default) records are
+  exported, and a larger result returns 400. A scope with no records returns 200
+  and an empty bundle. The bundle has a format name, the time of the export, the
+  scope, the record count, the records and a `bundleHash`. Each record carries its
+  fields, the hashes of the main chain, and an `exportHash`. The `exportHash`
+  chain is a plain SHA-256 that links the records of the bundle to each other,
+  starting from the genesis value, and `bundleHash` covers the scope, the time, the
+  count and the last `exportHash`. The receiver needs no secret key and no database.
+  It recomputes `contentHash` of every record from the fields, the `exportHash`
+  chain, the count and `bundleHash`. The algorithm is described in the README, and
+  the same check is in the code as `BundleVerifier`.
+
+- Reason: The main chain uses a secret key, so the receiver cannot check it, and
+  giving the key away would let the receiver forge records. A second chain that
+  uses plain SHA-256 can be recomputed by anyone, which is what "check on its own"
+  needs. The records of one resource do not follow each other in the main chain
+  (the sequences have gaps), so the bundle needs a chain of its own. Archived
+  records are part of the history, and the commitment of a sensitive value keeps
+  the bundle valid after a redaction.
+
+- Risk: Without a signature, anyone who changes a record can recompute the
+  `contentHash`, the `exportHash` chain and `bundleHash`, and the bundle still
+  passes. The check can only show that a bundle is consistent, not who made it.
+  The receiver also cannot know that the server left a record out, because the
+  records of a scope are not numbered. The keyed `recordHash` and `previousHash`
+  of the main chain are carried in the bundle, but the receiver cannot check them
+  without the key. A large export is read in one request. The export is not
+  recorded as an audit event.
+
+- Mitigation: The sender should give `bundleHash` to the receiver through another
+  channel, for example in a message or a ticket, and the receiver compares it with
+  the one in the file. A signature of `bundleHash` with a private key kept by the
+  service, checked with a public key by the receiver, would close the case of a
+  rebuilt bundle and is a future improvement. The spec does not ask for a signature.
+  The limit on the size of a bundle is a configuration value. Tests show each of
+  these limits and mark them as known limitations.

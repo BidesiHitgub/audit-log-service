@@ -96,6 +96,41 @@ commitment = "sha256:" + SHA256( salt | fieldPath | value )
 - The salt comes from the secret key, the idempotency key and the path, and is not random. A retry of the same request then gives the same commitment and the same `contentHash`, so it is answered with 200 and not taken for a conflict. Two events with the same value get different commitments, because their idempotency keys differ.
 - The salt is not stored. Someone who knows the secret key and the idempotency key can compute it and guess a value with few possibilities, for example an account number. A database dump alone does not allow that.
 
+### The export bundle
+
+`GET /audit/export` returns the records of one `resourceId` or one `actorId` as a bundle that the receiver can check without a database and without a secret key. The main chain cannot be used for this, because its `recordHash` is keyed. The records of one resource also do not follow each other in the main chain, because the sequences between them belong to other resources. So the bundle has a chain of its own, made with plain SHA-256.
+
+```
+exportHash_1 = SHA256( genesis         | sequence | createdAt | contentHash | previousHash | recordHash )
+exportHash_n = SHA256( exportHash_n-1  | sequence | createdAt | contentHash | previousHash | recordHash )
+
+bundleHash   = SHA256( format | scopeType | scopeValue | exportedAt | recordCount | lastExportHash )
+```
+
+- The fields are joined with `|`. `genesis` is the same 64 zeros as in the main chain, and `lastExportHash` is the genesis value for an empty bundle.
+- `createdAt` and `exportedAt` are the text in the bundle, in the same format as in the main chain (UTC, six fractional digits). The receiver hashes the text that it sees.
+- `format` is `audit-export-v1`. It is part of the hash and must never change for that format name.
+- `previousHash` and `recordHash` are the keyed hashes of the main chain, carried unchanged. They are covered by `exportHash`, but the receiver cannot check them, because it has no key.
+- The bundle holds the fields of each record, the commitment of a sensitive field and never its real value, and no `archivedAt`. Archived records are included.
+
+The receiver checks, in this order, and stops at the first problem:
+
+| Violation type | Meaning |
+|---|---|
+| `UNSUPPORTED_FORMAT` | The format name is not known. |
+| `SEQUENCE_ORDER` | The sequences do not grow from record to record. |
+| `SCOPE_MISMATCH` | A record does not belong to the scope of the bundle. |
+| `CONTENT_HASH_MISMATCH` | `contentHash` computed from the fields (section 3) differs from the one in the record. |
+| `EXPORT_HASH_MISMATCH` | The export chain does not fit: a record was changed, removed, added or moved. |
+| `RECORD_COUNT_MISMATCH` | `recordCount` is not the number of records. |
+| `BUNDLE_HASH_MISMATCH` | `bundleHash` does not fit the scope, the time, the count and the last export hash. |
+
+The same check is in the code as `BundleVerifier`, which uses plain SHA-256 only. The README describes the steps for a receiver.
+
+At most `Export:MaxRecords` records are exported (10000 by default), and a larger result is refused with 400. An export only reads, so it does not take the chain lock, and it does not change anything.
+
+What the check cannot do: there is no signature, so someone who changes a record and recomputes `contentHash`, the export chain and `bundleHash` makes a bundle that passes. The sender should give `bundleHash` to the receiver through another channel. The receiver also cannot know that a record was left out, because the records of a scope are not numbered. A signature of `bundleHash` with a private key kept by the service is a future improvement.
+
 ### The secret key
 
 The service does not start, write or verify when the key is not configured. The key must not change, because every existing `recordHash` and every commitment was made with it, and a new key would make every existing record fail verification. Key rotation is not supported.
@@ -150,6 +185,7 @@ Inside the write service:
 | `POST /audit/events` | writer key | Add an event. Requires the `Idempotency-Key` header. |
 | `GET /audit/events` | reader, writer or admin key | Query events with filters and pagination. |
 | `GET /audit/verify` | reader, writer or admin key | Walk the full chain and report the result (section 6). |
+| `GET /audit/export` | reader, writer or admin key | Export the records of one resource or one actor as a bundle that the receiver can check (section 2). |
 | `POST /audit/retention/run` | admin key | Archive the records that are older than the retention window. |
 | `POST /audit/redact` | admin key | Remove the real value of a sensitive field. |
 
@@ -157,7 +193,7 @@ No endpoint changes or deletes the content of a record. After a record is writte
 
 ### Authentication
 
-Three API keys from configuration, sent in the `X-Api-Key` header and compared in fixed time. A missing or invalid key returns 401. Any valid key can read. Writing needs the writer key, and archiving and redacting need the admin key. Any other valid key on those endpoints returns 403. The admin key cannot write events, and the writer key cannot archive or redact.
+Three API keys from configuration, sent in the `X-Api-Key` header and compared in fixed time. A missing or invalid key returns 401. Any valid key can read, verify and export. Writing needs the writer key, and archiving and redacting need the admin key. Any other valid key on those endpoints returns 403. The admin key cannot write events, and the writer key cannot archive or redact.
 
 ### Write
 
@@ -205,6 +241,18 @@ The body has `eventType`, `actorId`, `resourceType`, `resourceId` and `payload`.
 
 A retry of a write request after the value was redacted returns the original record with 200, and the value is not stored again.
 
+### Export
+
+`GET /audit/export` takes exactly one of `resourceId` and `actorId` and returns a bundle with the records of that resource or actor, in the order of their sequence. It only reads, so it does not take the chain lock.
+
+The bundle has `format`, `exportedAt`, `scope` (`type` and `value`), `recordCount`, `records` and `bundleHash`. Each record has `sequence`, `eventType`, `actorId`, `resourceType`, `resourceId`, `payload`, `createdAt`, `contentHash`, `previousHash`, `recordHash` and `exportHash`. Archived records are included. A sensitive field shows its commitment and never its real value. The formulas and the check that the receiver makes are in section 2.
+
+| Status | Meaning |
+|---|---|
+| 200 | The bundle. A scope with no records gives a valid bundle with `recordCount` 0. |
+| 400 | Neither or both of `resourceId` and `actorId` were sent, or more than `Export:MaxRecords` records match. |
+| 401 | API key missing or invalid. |
+
 ## 6. Chain verification
 
 `GET /audit/verify` can be called with a reader key or a writer key. It reads the end of the chain (the last sequence and the chain head) in one statement, so both belong to the same moment. Records added while the check runs are not part of it, and cannot cause a false result.
@@ -245,14 +293,15 @@ Not detected:
 
 The prototype uses a single API project with layers separated by folders, plus a separate test project. This keeps the prototype simple, and the layers can be moved into libraries later.
 
-- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query), `AuditVerifyController` (verify), `AuditRetentionController` (archive) and `AuditRedactionController` (redact). They stay thin and only map the result of the service to an HTTP status code.
+- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query), `AuditVerifyController` (verify), `AuditExportController` (export), `AuditRetentionController` (archive) and `AuditRedactionController` (redact). They stay thin and only map the result of the service to an HTTP status code.
 - **Filters:** an API key filter (401/403, with the reader, writer and admin roles) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
 - **Interfaces:** the contracts for services and repositories, kept in one `Interfaces` folder.
-- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the commitments for sensitive fields, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification. `AuditRetentionService` works out the cutoff from the configured window and asks the repository to archive older records. `AuditRedactionService` checks the request and asks the repository to remove a real value.
-- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries, the chain head update, the real sensitive values, the archive update and the redaction update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain and batches of records for verification. It does not take the chain lock.
-- **Hashing:** `CanonicalJson`, `EventHasher` (record hash, head hash and the commitment) and `CommonConstants`. They are the only place where hash input is built. The constants that are part of the hash (separator, timestamp format, genesis value) must never change.
+- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the commitments for sensitive fields, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification. `AuditExportService` checks the scope, reads the records of one resource or actor and builds the bundle with its export chain. `AuditRetentionService` works out the cutoff from the configured window and asks the repository to archive older records. `AuditRedactionService` checks the request and asks the repository to remove a real value.
+- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries, the chain head update, the real sensitive values, the archive update and the redaction update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain, batches of records for verification and the records of one scope for an export. It does not take the chain lock.
+- **Hashing:** `CanonicalJson`, `EventHasher` (record hash, head hash and the commitment), `ExportHasher` (the plain SHA-256 hashes of a bundle) and `CommonConstants`. They are the only place where hash input is built. The constants that are part of a hash (separator, timestamp format, genesis value, export format name) must never change.
 - **Redaction:** `SensitivePayload` reads the value at a dot path of the payload and replaces it with a commitment.
-- **Verification:** `ChainChecker` checks one record, and `ViolationType` lists the violation types.
+- **Verification:** `ChainChecker` checks one record of the main chain, and `ViolationType` lists its violation types.
+- **Export:** `BundleVerifier` is the check that a receiver makes on a bundle. It uses plain SHA-256 only, so it needs no database and no secret key. `BundleViolationType` lists its violation types.
 - **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes.
 - **Data:** the EF Core `DbContext`, the `AuditEvent`, `ChainHead` and `SensitiveValue` entities and migrations on PostgreSQL.
 
@@ -260,15 +309,18 @@ The prototype uses a single API project with layers separated by folders, plus a
 
 - Writes are serialized, which limits throughput (section 4).
 - Query pagination uses page numbers. On a very large table a high page number is slow, because the database reads the earlier rows and skips them. A cursor based on `sequence` would be faster.
-- There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`, `archived_at`), so a query over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
+- There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`, `archived_at`), so a query or an export over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
 - Verification reads the whole chain in one request, so on a very long chain it can be slow and may time out.
 - Retention is a soft delete. It hides old records from queries but does not remove the data, so it does not meet a privacy need by itself. Redaction is meant for that.
-- The retention run does not start on its own, and it does not leave an audit event of who archived what. The same is true for a redaction.
+- The retention run does not start on its own, and it does not leave an audit event of who archived what. The same is true for a redaction and for an export.
 - `archivedAt` and `redactedAt` are not part of any hash, so a change to them in the database is not detected. Anyone with the admin key can hide old records from normal queries and remove real sensitive values.
 - A field must be named in `sensitiveFields` when the event is written. A field that was stored in plain text cannot be redacted later without breaking the chain.
 - Until a value is redacted, the real value is stored in plain text in `sensitive_values`, in the same database. Only strings and numbers can be redacted, and a redaction cannot be undone.
 - The salt of a commitment comes from the secret key, the idempotency key and the path, and is not stored. Someone who knows the key and the idempotency key can recompute it and guess a value with few possibilities, such as an account number. A random salt kept in the sensitive table would close this, but a retry would then need another way to tell that it is the same request.
 - After a redaction nobody can check a commitment against the real value, because the value is gone.
+- An export bundle has no signature. Someone who changes a record and recomputes the content hash, the export chain and the bundle hash makes a bundle that passes the receiver's check. The sender should give the bundle hash to the receiver through another channel. A signature with a private key kept by the service would close this.
+- The receiver of a bundle cannot know that a record of the scope was left out, because the records of a scope are not numbered. The keyed hashes of the main chain are in the bundle, but the receiver cannot check them without the secret key.
+- An export is read in one request and is limited to `Export:MaxRecords` records. A larger scope has to be split by the caller.
 - The secret key (`Security:ChainKey`) protects the chain against someone who does not have it. Someone who knows the key can rewrite the chain and the chain head.
 - Someone who saved an older chain head can delete the last record and put the old head back, and verification passes. Keeping the head outside the database would close this.
 - There is one secret key and no key rotation. A new key would make every existing record fail verification. The key in `appsettings.Development.json` is a public demo value and must not be used outside local development.

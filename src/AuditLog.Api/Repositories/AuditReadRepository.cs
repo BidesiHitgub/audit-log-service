@@ -55,4 +55,18 @@ public class AuditReadRepository(AuditDbContext db) : IAuditReadRepository
             .OrderBy(e => e.Sequence)
             .Take(take)
             .ToListAsync(ct);
+
+    // Archived records are included, because an export is for audit and the history must be complete.
+    public async Task<IReadOnlyList<AuditEvent>> GetForExportAsync(
+        string? resourceId, string? actorId, int take, CancellationToken ct = default)
+    {
+        var query = db.AuditEvents.AsNoTracking().AsQueryable();
+
+        if (resourceId is not null)
+            query = query.Where(e => e.ResourceId == resourceId);
+        if (actorId is not null)
+            query = query.Where(e => e.ActorId == actorId);
+
+        return await query.OrderBy(e => e.Sequence).Take(take).ToListAsync(ct);
+    }
 }
