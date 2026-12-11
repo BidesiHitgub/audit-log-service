@@ -7,7 +7,7 @@ using System.Text;
 
 namespace AuditLog.Api.Filter;
 
-public enum ApiRole { Reader, Writer, Admin }
+public enum ApiRole { Reader, Writer, Admin, Regulator }
 
 // Usage: [RequireApiKey(ApiRole.Writer)] on a controller or action.
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
@@ -32,8 +32,13 @@ public class ApiKeyFilter(ApiRole required, IConfiguration config) : IAuthorizat
             return;
         }
 
-        // Any valid key can read. Writing needs the writer key and archiving needs the admin key.
-        if (required != ApiRole.Reader && actual != required)
+        // The regulator key works only on the compliance endpoint. Any other valid key can read.
+        // Writing needs the writer key, and archiving and redacting need the admin key.
+        var allowed = required == ApiRole.Reader
+            ? actual != ApiRole.Regulator
+            : actual == required;
+
+        if (!allowed)
         {
             context.Result = new StatusCodeResult(StatusCodes.Status403Forbidden);
         }
@@ -45,6 +50,7 @@ public class ApiKeyFilter(ApiRole required, IConfiguration config) : IAuthorizat
         if (Matches(provided, config["ApiKeys:Writer"])) return ApiRole.Writer;
         if (Matches(provided, config["ApiKeys:Reader"])) return ApiRole.Reader;
         if (Matches(provided, config["ApiKeys:Admin"])) return ApiRole.Admin;
+        if (Matches(provided, config["ApiKeys:Regulator"])) return ApiRole.Regulator;
         return null;
     }
 

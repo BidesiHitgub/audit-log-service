@@ -188,12 +188,22 @@ Inside the write service:
 | `GET /audit/export` | reader, writer or admin key | Export the records of one resource or one actor as a bundle that the receiver can check (section 2). |
 | `POST /audit/retention/run` | admin key | Archive the records that are older than the retention window. |
 | `POST /audit/redact` | admin key | Remove the real value of a sensitive field. |
+| `GET /compliance/accounts/{accountId}/access` | regulator key | Report the recorded access to one client account in a period. |
 
 No endpoint changes or deletes the content of a record. After a record is written the API can change only two things, and neither is part of any hash: the retention run fills `archivedAt`, and a redaction empties a real value in `sensitive_values`.
 
 ### Authentication
 
-Three API keys from configuration, sent in the `X-Api-Key` header and compared in fixed time. A missing or invalid key returns 401. Any valid key can read, verify and export. Writing needs the writer key, and archiving and redacting need the admin key. Any other valid key on those endpoints returns 403. The admin key cannot write events, and the writer key cannot archive or redact.
+Four API keys from configuration, sent in the `X-Api-Key` header and compared in fixed time. A missing or invalid key returns 401. A valid key that is not allowed on an endpoint returns 403.
+
+| Key | Allowed |
+|---|---|
+| Reader | Query, verify and export. |
+| Writer | Write, and everything that the reader key can do. |
+| Admin | Archive and redact, and everything that the reader key can do. It cannot write events. |
+| Regulator | The compliance endpoint only. It gets 403 on every other endpoint. |
+
+The writer key cannot archive or redact. The reader, writer and admin keys get 403 on the compliance endpoint. If the regulator key is not configured, nobody can use that endpoint.
 
 ### Write
 
@@ -210,7 +220,7 @@ The body has `eventType`, `actorId`, `resourceType`, `resourceId` and `payload`.
 
 ### Query
 
-`GET /audit/events` can be called with any valid key. All parameters are optional.
+`GET /audit/events` can be called with the reader, writer or admin key. All parameters are optional.
 
 - Filters, any combination: `actorId`, `resourceType`, `resourceId`, `eventType`, `from`, `to`.
 - `from` and `to` apply to `createdAt`. `from` is inclusive and `to` is exclusive.
@@ -253,6 +263,25 @@ The bundle has `format`, `exportedAt`, `scope` (`type` and `value`), `recordCoun
 | 400 | Neither or both of `resourceId` and `actorId` were sent, or more than `Export:MaxRecords` records match. |
 | 401 | API key missing or invalid. |
 
+### Compliance report
+
+`GET /compliance/accounts/{accountId}/access` reports which events were recorded on one client account in a period. It can be called with the regulator key only. It reads the records through the same repository method as the query endpoint, so the two cannot disagree about which records match. It only reads, so it does not take the chain lock.
+
+- An event counts as access when its `resourceType` is `CLIENT_ACCOUNT` and its `resourceId` is the account. Every event type counts, and there is no fixed list.
+- `from` and `to` are both required. `from` is inclusive and `to` is exclusive, `from` must not be after `to`, and the range may be at most `Compliance:MaxRangeDays` (1095 days by default). Times are UTC, and a time without a zone is taken as UTC.
+- Archived records are always included.
+- Records are in the order in which they were written. Paging uses `page` and `pageSize`, with the same default (50) and maximum (100) as the query endpoint.
+- The response has `accountId`, `from`, `to`, `page`, `pageSize` and `entries`. Each entry has `sequence`, `createdAt`, `actorId`, `eventType`, `resourceId` and `archivedAt`. It has no payload, so a regulator sees no sensitive value and not even its commitment.
+
+| Status | Meaning |
+|---|---|
+| 200 | The report. An account with no events gives an empty `entries` list. |
+| 400 | `from` or `to` is missing, `from` is after `to`, the range is too long, `page` or `pageSize` is below 1, or `page` is too large. |
+| 401 | API key missing or invalid. |
+| 403 | A valid key that is not the regulator key. |
+
+What the report does not show: the outcome of an access, the state of the chain, and who asked. The reasons are in the requirements (entry 15).
+
 ## 6. Chain verification
 
 `GET /audit/verify` can be called with a reader key or a writer key. It reads the end of the chain (the last sequence and the chain head) in one statement, so both belong to the same moment. Records added while the check runs are not part of it, and cannot cause a false result.
@@ -293,26 +322,26 @@ Not detected:
 
 The prototype uses a single API project with layers separated by folders, plus a separate test project. This keeps the prototype simple, and the layers can be moved into libraries later.
 
-- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query), `AuditVerifyController` (verify), `AuditExportController` (export), `AuditRetentionController` (archive) and `AuditRedactionController` (redact). They stay thin and only map the result of the service to an HTTP status code.
-- **Filters:** an API key filter (401/403, with the reader, writer and admin roles) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
+- **Controllers:** `AuditEventsController` (write), `AuditEventsQueryController` (query), `AuditVerifyController` (verify), `AuditExportController` (export), `AuditRetentionController` (archive), `AuditRedactionController` (redact) and `ComplianceController` (access report). They stay thin and only map the result of the service to an HTTP status code.
+- **Filters:** an API key filter (401/403, with the reader, writer, admin and regulator roles) and an action filter that rejects a request without the `Idempotency-Key` header (400). These are HTTP concerns, so they live outside the service.
 - **Interfaces:** the contracts for services and repositories, kept in one `Interfaces` folder.
-- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the commitments for sensitive fields, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification. `AuditExportService` checks the scope, reads the records of one resource or actor and builds the bundle with its export chain. `AuditRetentionService` works out the cutoff from the configured window and asks the repository to archive older records. `AuditRedactionService` checks the request and asks the repository to remove a real value.
-- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries, the chain head update, the real sensitive values, the archive update and the redaction update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain, batches of records for verification and the records of one scope for an export. It does not take the chain lock.
-- **Hashing:** `CanonicalJson`, `EventHasher` (record hash, head hash and the commitment), `ExportHasher` (the plain SHA-256 hashes of a bundle) and `CommonConstants`. They are the only place where hash input is built. The constants that are part of a hash (separator, timestamp format, genesis value, export format name) must never change.
+- **Services:** `AuditWriteService` holds the business logic for writing: request validation, the commitments for sensitive fields, the duplicate decision, sequence assignment and hashing. `AuditReadService` validates the query (page size, order, time range), converts times to UTC and asks the repository for a page. It also walks the chain for verification. `AuditExportService` checks the scope, reads the records of one resource or actor and builds the bundle with its export chain. `AuditRetentionService` works out the cutoff from the configured window and asks the repository to archive older records. `AuditRedactionService` checks the request and asks the repository to remove a real value. `AuditComplianceService` checks the period and the paging of an access report, builds the filter for the events on one client account and shapes the entries.
+- **Repositories:** `AuditRepository` holds the database access for writing: the transaction, the advisory lock, the queries, the chain head update, the real sensitive values, the archive update and the redaction update. The lock lives only on the write side. `AuditReadRepository` only reads: filtered pages, the end of the chain, batches of records for verification and the records of one scope for an export. It does not take the chain lock. The query endpoint and the access report use the same method of it to find records.
+- **Hashing:** `CanonicalJson`, `EventHasher` (record hash, head hash and the commitment), `ExportHasher` (the plain SHA-256 hashes of a bundle) and `CommonConstants`. They are the only place where hash input is built. The constants that are part of a hash (separator, timestamp format, genesis value, export format name) must never change. `CommonConstants` also holds the resource type `CLIENT_ACCOUNT`, which is not part of any hash.
 - **Redaction:** `SensitivePayload` reads the value at a dot path of the payload and replaces it with a commitment.
 - **Verification:** `ChainChecker` checks one record of the main chain, and `ViolationType` lists its violation types.
 - **Export:** `BundleVerifier` is the check that a receiver makes on a bundle. It uses plain SHA-256 only, so it needs no database and no secret key. `BundleViolationType` lists its violation types.
-- **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes.
+- **Models:** request and response models are kept separate from the database entity, so the API does not change when the table changes. The entries of an access report have no payload field.
 - **Data:** the EF Core `DbContext`, the `AuditEvent`, `ChainHead` and `SensitiveValue` entities and migrations on PostgreSQL.
 
 ### Trade-offs and limitations
 
 - Writes are serialized, which limits throughput (section 4).
-- Query pagination uses page numbers. On a very large table a high page number is slow, because the database reads the earlier rows and skips them. A cursor based on `sequence` would be faster.
-- There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`, `archived_at`), so a query or an export over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
+- Query pagination uses page numbers. On a very large table a high page number is slow, because the database reads the earlier rows and skips them. A cursor based on `sequence` would be faster. The access report pages the same way.
+- There are no indexes on the filter columns (`actor_id`, `resource_type`, `resource_id`, `event_type`, `created_at`, `archived_at`), so a query, an export or an access report over a very large table can be slow. Every index would slow down each insert, and inserts run inside the chain lock. When the data grows, `actor_id` and `(resource_type, resource_id)` are the first columns to index.
 - Verification reads the whole chain in one request, so on a very long chain it can be slow and may time out.
 - Retention is a soft delete. It hides old records from queries but does not remove the data, so it does not meet a privacy need by itself. Redaction is meant for that.
-- The retention run does not start on its own, and it does not leave an audit event of who archived what. The same is true for a redaction and for an export.
+- The retention run does not start on its own, and it does not leave an audit event of who archived what. The same is true for a redaction, an export and an access report.
 - `archivedAt` and `redactedAt` are not part of any hash, so a change to them in the database is not detected. Anyone with the admin key can hide old records from normal queries and remove real sensitive values.
 - A field must be named in `sensitiveFields` when the event is written. A field that was stored in plain text cannot be redacted later without breaking the chain.
 - Until a value is redacted, the real value is stored in plain text in `sensitive_values`, in the same database. Only strings and numbers can be redacted, and a redaction cannot be undone.
@@ -321,12 +350,15 @@ The prototype uses a single API project with layers separated by folders, plus a
 - An export bundle has no signature. Someone who changes a record and recomputes the content hash, the export chain and the bundle hash makes a bundle that passes the receiver's check. The sender should give the bundle hash to the receiver through another channel. A signature with a private key kept by the service would close this.
 - The receiver of a bundle cannot know that a record of the scope was left out, because the records of a scope are not numbered. The keyed hashes of the main chain are in the bundle, but the receiver cannot check them without the secret key.
 - An export is read in one request and is limited to `Export:MaxRecords` records. A larger scope has to be split by the caller.
+- The access report is only as complete as what the applications recorded. An access that no application sent as an event is not in it, and nothing in the report tells the regulator so. An event that touches the account but is stored under another resource is not found either.
+- The access report does not show the outcome of an access (allowed or refused). An application can put an `outcome` in the payload, but the service does not read it. It does not show the state of the chain either, and a regulator cannot call `/audit/verify` with its key.
+- There is one regulator key for all regulators, so the service cannot tell who asked, and nothing records that a report was read. A period longer than `Compliance:MaxRangeDays` has to be split by the caller.
 - The secret key (`Security:ChainKey`) protects the chain against someone who does not have it. Someone who knows the key can rewrite the chain and the chain head.
 - Someone who saved an older chain head can delete the last record and put the old head back, and verification passes. Keeping the head outside the database would close this.
 - There is one secret key and no key rotation. A new key would make every existing record fail verification. The key in `appsettings.Development.json` is a public demo value and must not be used outside local development.
 - A change to `idempotencyKey` in the database is not detected, because it is not part of the hash.
 - `actorId` is supplied by the caller and is not verified, so a holder of the writer key can record events under any actor name.
-- Three shared API keys (reader, writer, admin), no per-user identity.
+- Four shared API keys (reader, writer, admin, regulator), no per-user identity.
 - Idempotency keys are stored with the record and never expire.
 - Payload shape is not validated per `eventType`.
 - A database administrator can still change data. The design makes this detectable, it does not make it impossible.

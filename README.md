@@ -4,8 +4,8 @@ A tamper-evident audit log service built with ASP.NET Core and PostgreSQL.
 Events are append-only and linked by a hash chain, so changes to past records can be detected.
 
 Status: the write (`POST /audit/events`), query (`GET /audit/events`), verify (`GET /audit/verify`),
-export (`GET /audit/export`), retention (`POST /audit/retention/run`) and redaction (`POST /audit/redact`)
-endpoints work. Compliance reporting is being added.
+export (`GET /audit/export`), retention (`POST /audit/retention/run`), redaction (`POST /audit/redact`)
+and compliance report (`GET /compliance/accounts/{accountId}/access`) endpoints work.
 
 ## Requirements
 
@@ -59,9 +59,10 @@ Demo keys for local development (from `appsettings.Development.json`):
 
 | Role | Key | Allowed |
 |---|---|---|
-| Writer | `dev-writer-key` | Write and read |
+| Writer | `dev-writer-key` | Write, and everything that the reader key can do |
 | Reader | `dev-reader-key` | Read only: query, verify and export |
 | Admin | `dev-admin-key` | Read, archive old records and redact values. It cannot write events |
+| Regulator | `dev-regulator-key` | The compliance report only. It gets 403 on every other endpoint |
 
 Example body:
 
@@ -373,6 +374,81 @@ example in a message), and the receiver compares it with the file. The receiver 
 the scope was left out. `previousHash` and `recordHash` come from the main chain, which uses a secret key, so the
 receiver cannot check them. They are only covered by `exportHash`.
 
+## Compliance report
+
+`GET /compliance/accounts/{accountId}/access`
+
+Send `X-Api-Key` with the regulator key. The endpoint lists the events that were recorded on one client account in a
+period: who made them, when, and what kind of event it was. Archived records are included.
+
+```
+curl.exe "http://localhost:5052/compliance/accounts/ACC-123/access?from=2026-12-01T00:00:00Z&to=2026-12-31T00:00:00Z" -H "X-Api-Key: dev-regulator-key"
+```
+
+Quote the URL, because `&` has a special meaning in PowerShell.
+
+| Parameter | Meaning |
+|---|---|
+| `from` | Required. Events recorded at or after this time |
+| `to` | Required. Events recorded before this time |
+| `page` | Page number, starting at 1 (default 1) |
+| `pageSize` | Records per page (default 50, maximum 100) |
+
+Times are UTC. Send them with a `Z`. A time without a zone is treated as UTC. `from` must not be after `to`, and
+the range may be at most `Compliance:MaxRangeDays` days (1095 by default, about three years). Records are in the
+order in which they were written.
+
+Response (shortened):
+
+```json
+{
+  "accountId": "ACC-123",
+  "from": "2026-12-01T00:00:00Z",
+  "to": "2026-12-31T00:00:00Z",
+  "page": 1,
+  "pageSize": 50,
+  "entries": [
+    {
+      "sequence": 4,
+      "createdAt": "2026-12-10T16:09:45.009558Z",
+      "actorId": "ravi",
+      "eventType": "ACCOUNT_VIEWED",
+      "resourceId": "ACC-123",
+      "archivedAt": null
+    }
+  ]
+}
+```
+
+An empty `entries` list means that no event was recorded for the account in that period, or that there are no more
+pages. The report has no payload, so it never shows a sensitive value.
+
+| Status | Meaning |
+|---|---|
+| 200 | The report |
+| 400 | `from` or `to` is missing, `from` is after `to`, the range is too long, or `page` or `pageSize` is below 1 |
+| 401 | `X-Api-Key` missing or invalid |
+| 403 | A valid key that is not the regulator key |
+
+### What the applications must record
+
+The report shows what the applications sent to this service. An access that no application recorded is not in it, and
+nothing in the report says so. To make the report complete, every application that reads or changes the data of a
+client account should send one event for each access:
+
+- `resourceType` must be `CLIENT_ACCOUNT`, and `resourceId` must be the id of the account.
+- `eventType` can be anything that describes the access, for example `ACCOUNT_VIEWED`, `ACCOUNT_UPDATED` or
+  `PERMISSION_GRANTED`. There is no fixed list.
+- `actorId` is the person or system that made the access.
+- It is recommended to put `"outcome": "SUCCESS"` or `"outcome": "DENIED"` in the payload. The service does not read
+  it and the report does not show it yet.
+
+### What the report does not do
+
+It does not show whether an access was refused, it does not show the state of the chain, it does not record who asked
+for the report, and it is not a PDF or a dashboard. The reasons are in `docs/REQUIREMENTS.md` (entry 15). A regulator
+cannot call `GET /audit/verify` with its key. The compliance team can run it with a reader key and pass the result on.
+
 ## Run the tests
 
 ```
@@ -394,6 +470,8 @@ Docker must be running. The integration tests start their own PostgreSQL contain
 | `Limits:MaxQueryRangeDays` | Longest `from` to `to` range allowed (default 90) |
 | `Retention:Days` | Records older than this many days are archived by the retention run (default 365) |
 | `Export:MaxRecords` | Most records one export may hold (default 10000). A larger result returns 400 |
+| `Compliance:MaxRangeDays` | Longest `from` to `to` range of a compliance report (default 1095) |
+| `ApiKeys:Regulator` | Regulator key for the compliance report. Override with `ApiKeys__Regulator` |
 | `ApiKeys:Admin` | Admin key for the retention run. Override with `ApiKeys__Admin` |
 
 The keys and the database password in this repository are demo values for local development only.

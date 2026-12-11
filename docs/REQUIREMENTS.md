@@ -325,3 +325,172 @@
   rebuilt bundle and is a future improvement. The spec does not ask for a signature.
   The limit on the size of a bundle is a configuration value. Tests show each of
   these limits and mark them as known limitations.
+
+  ### 13. Who the regulator is and what it may do
+- Ambiguity: The requirement does not say who a regulator is, how the service
+  knows that a caller is one, or what a regulator may see. It could be a
+  user with the reader key, a role with more rights, or a separate role.
+
+- Assumption: A regulator is a separate role with its own API key
+  (`ApiKeys:Regulator`), sent in the `X-Api-Key` header like the other keys. It
+  works only on the compliance endpoint
+  `GET /compliance/accounts/{accountId}/access`. On every other endpoint it gets
+  403, and the reader, writer and admin keys get 403 on the compliance
+  endpoint. A request without a key, or with a wrong key, gets 401. If the
+  regulator key is not configured, nobody can use the compliance endpoint. The
+  report shows `sequence`, time, `actorId`, `eventType`, `resourceId` and
+  `archivedAt` of each event, and never a payload, so a regulator sees no
+  sensitive value and not even its commitment.
+
+- Reason: The reader key can read every record, so giving it to a regulator
+  would let it see more than the audit of one account needs. A separate role
+  keeps what a regulator may see small and easy to explain. Leaving the payload
+  out of the report means redaction and the report never work against each
+  other.
+
+- Risk: There is one regulator key for every regulator, so the service cannot
+  tell which person or authority asked. A regulator also cannot run the chain
+  verification itself, because the key does not work on `/audit/verify`. If the
+  key leaks, anyone can read who accessed every account.
+
+- Mitigation: The key comes from configuration or the environment and is
+  compared in fixed time. The regulator key cannot write, archive, redact or
+  export. A key for each regulator, and a way for the regulator to ask for the
+  verification result, are future improvements. Tests show that the regulator key
+  is accepted on the compliance endpoint only and that every other key is
+  refused there.
+
+  ### 14. Time range, archived records and size of the report
+- Ambiguity: The requirement does not say for which period a regulator may ask,
+  whether the period must be given, how long it may be, whether archived records
+  belong to the answer, or how a long list is returned.
+
+- Assumption: `from` and `to` are both required, and a request without either
+  returns 400. `from` is included and `to` is not, so two reports that follow
+  each other never count a record twice and never miss one. `from` must not be
+  after `to`, and the range may be at most `Compliance:MaxRangeDays` (1095 days,
+  about three years, by default). Times are UTC, and a time without a zone is
+  taken as UTC. A time with an offset is converted to UTC. The report is paged
+  with `page` and `pageSize`, with the same default (50) and maximum (100) as the
+  query endpoint, and a larger page size is capped. Archived records are always
+  included and carry their `archivedAt`. Records are in the order in which they
+  were written.
+
+- Reason: A regulator looks at a period that it names, so asking for both ends
+  keeps a request from reading the whole history by mistake. The limit for a
+  regulator is longer than the 90 days of the query endpoint, because an audit
+  often looks back for years. Archived records are part of the history, and a
+  regulator who could not see them would get an incomplete answer. A time without
+  a zone has no offset to convert, and the time zone of the server differs from
+  machine to machine, so UTC is the only rule that gives the same answer
+  everywhere.
+
+- Risk: A period longer than the limit has to be split into several requests by
+  the caller. A client that sends local time with no zone gets results shifted by
+  the difference to UTC, and nothing tells it so. A high page number is slow on a
+  very large table, because the database reads the earlier rows and skips them.
+  The query uses no index on the account, so a report over a very large table can
+  be slow. There is no total count.
+
+- Mitigation: The limit and the page sizes are configuration values. The README
+  tells clients to send a `Z`. Tests cover the border of the range, the three
+  kinds of time, and the paging. A cursor and an index on `resource_id` are
+  future improvements, the same ones that are written down for the query
+  endpoint.
+
+  ### 15. What was left out, and why
+- Ambiguity: The requirement is bigger than one endpoint. A regulator may also
+  want to know whether a try was refused, whether the log can be trusted, who
+  looked at the log itself, and a report that can be read or sent. The spec does
+  not say which of these belong to this task.
+
+- Assumption: Only the access report is built (the endpoint, the regulator key,
+  the period, archived records and paging). Five things are left out on
+  purpose:
+  1. The outcome of an access (allowed or refused). The service stores whatever
+     payload an application sends. An application can put an `outcome` field
+     such as `SUCCESS` or `DENIED` in it, but the service does not read it, does
+     not require it, and the report does not show it.
+  2. The state of the chain in the report. `GET /audit/verify` already checks the
+     chain, but the regulator key cannot call it, so a regulator cannot get the
+     result by itself.
+  3. A record of the regulator's own access. Nothing says which regulator asked,
+     because there is one key for all of them.
+  4. A report that can be read or sent: a PDF, a dashboard, a file download or an
+     alert for suspicious access.
+  5. An access that no application recorded. The service stores and proves the
+     events that it receives, and it has no way to learn about the others.
+
+- Reason: 1. The service does not see the access itself. It would have to trust a
+  field that the application fills in, and a new column would change the hash.
+  2. The check reads the whole chain, which is slow on a large table, so adding it
+  to every report would make every report slow. 3. A log of who asked needs a
+  person or an authority behind the key, which this prototype does not have.
+  4. The spec asks for the ability to audit, and a report in JSON gives it. A
+  document or a dashboard is about how the result looks and not about whether it
+  is right. 5. It is outside what any log can do.
+
+- Risk: A regulator cannot tell a refused try from an allowed one. It has to
+  trust the chain without being able to check it. Nobody can see who read the
+  report. The most important gap is item 5: if an application does not send an
+  event for an access, the report says nothing about it, and nothing in the
+  report tells the regulator that.
+
+- Mitigation: The README tells the applications to record every access to
+  account data as an event with `resourceType` `CLIENT_ACCOUNT`, and to put the
+  outcome in the payload as `outcome`. The compliance team can run
+  `GET /audit/verify` with a reader key and give the result to the regulator.
+  Every item above is written down as a limitation of the service. Future work,
+  in this order: show `outcome` in the report, give the regulator a way to ask
+  for the chain state, a key for each regulator with a record of every report,
+  and a download of the report.
+
+  ### 16. What was built and the design
+- Ambiguity: The spec asks for the clarified requirement, the design decisions
+  that follow from it, and the implementation or a reasoned partial
+  implementation with a clear boundary. It does not say how much to build.
+
+- Assumption: A partial implementation is built: one endpoint for the access
+  report. Everything else is described in entry 15.
+
+  | Part | Built? |
+  |---|---|
+  | Regulator role and key, limited to the compliance endpoint | Yes |
+  | `GET /compliance/accounts/{accountId}/access` with `from`, `to`, `page`, `pageSize` | Yes |
+  | Archived records in the report | Yes |
+  | Outcome of an access, chain state in the report, log of the regulator's own access | No (entry 15) |
+  | PDF, dashboard, alerts | No (entry 15) |
+
+  The flow of a request:
+
+  ```
+  Regulator key
+    -> API key filter        401 for a bad key, 403 for any key that is not the regulator key
+    -> ComplianceController  thin, only maps the result to 200 or 400
+    -> AuditComplianceService
+         checks from, to, range, page and pageSize, converts times to UTC,
+         builds the filter: resourceType CLIENT_ACCOUNT, resourceId = account,
+         any event type, archived records included
+    -> AuditReadRepository.QueryAsync   (the same code as the query endpoint)
+    -> report: sequence, time, actorId, eventType, resourceId, archivedAt
+  ```
+
+  There is no new table, no migration, and no change to any hash. The report
+  only reads, so it does not take the chain lock and cannot affect the chain.
+
+- Reason: The access report is the part that answers the question of the
+  regulator, and the rest is about how the answer is shown or checked. Reusing
+  the query code keeps one place that decides how records are found, so a
+  regulator and the query endpoint cannot disagree about which records match.
+  Putting the checks in the service and not in the controller keeps the rules
+  in one place that can be tested without a web server.
+
+- Risk: The report is only as complete as what the applications recorded (entry
+  15, item 5). Because the repository code is shared, a change to how records are
+  matched changes the report too.
+
+- Mitigation: Tests cover the rules of the service with a fake repository, the
+  controller with a fake service, and the whole report on a real PostgreSQL
+  with records of other accounts, archived records and redacted values next to
+  it. The README describes the endpoint and tells the applications what to
+  record.

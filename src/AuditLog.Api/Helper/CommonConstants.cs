@@ -26,4 +26,7 @@ public class CommonConstants
 
     // Part of the export hash. Never change it, or every bundle that was made before would fail its check.
     public const string ExportFormat = "audit-export-v1";
+
+    // Not part of any hash. The resource type that marks the data of a client account.
+    public const string ClientAccountResourceType = "CLIENT_ACCOUNT";
 }
